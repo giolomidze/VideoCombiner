@@ -31,7 +31,7 @@ namespace VideoCombinerGUI
 
             try
             {
-                await RunFfmpegProcessAsync(tempFileList, outputFileName);
+                await RunFfmpegProcessAsync(tempFileList, videoFiles.FirstOrDefault() ?? "", outputFileName);
                 await MonitorProcessingProgressAsync(outputFileName);
             }
             finally
@@ -71,7 +71,7 @@ namespace VideoCombinerGUI
             return tempFileList;
         }
 
-        private async Task RunFfmpegProcessAsync(string tempFileList, string outputFileName)
+        private async Task RunFfmpegProcessAsync(string tempFileList, string firstInputFile, string outputFileName)
         {
             if (!File.Exists(_ffmpegPath))
             {
@@ -83,8 +83,7 @@ namespace VideoCombinerGUI
                 StartInfo = new ProcessStartInfo
                 {
                     FileName = _ffmpegPath,
-                    Arguments =
-                        $"-y -f concat -safe 0 -i \"{tempFileList}\" -c copy \"{outputFileName}\" -progress pipe:1 -loglevel error",
+                    Arguments = BuildArguments(tempFileList, firstInputFile, outputFileName),
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardError = true,
@@ -92,8 +91,18 @@ namespace VideoCombinerGUI
                 }
             };
 
+            var errorLines = new Queue<string>();
             _ffmpegProcess.OutputDataReceived += (_, e) => { if (e.Data != null) OnProcessingProgressReceived(e.Data); };
-            _ffmpegProcess.ErrorDataReceived += (_, e) => { if (e.Data != null) OnProcessingProgressReceived(e.Data); };
+            _ffmpegProcess.ErrorDataReceived += (_, e) =>
+            {
+                if (e.Data == null) return;
+                lock (errorLines)
+                {
+                    errorLines.Enqueue(e.Data);
+                    while (errorLines.Count > MaxErrorLines) errorLines.Dequeue();
+                }
+                OnProcessingProgressReceived(e.Data);
+            };
 
             _ffmpegProcess.Start();
             _ffmpegProcess.BeginOutputReadLine();
@@ -103,8 +112,35 @@ namespace VideoCombinerGUI
 
             if (_ffmpegProcess.ExitCode != 0)
             {
-                throw new Exception("FFmpeg encountered an error during processing.");
+                string details;
+                lock (errorLines) details = string.Join(Environment.NewLine, errorLines);
+                var message = "FFmpeg encountered an error during processing.";
+                if (!string.IsNullOrWhiteSpace(details)) message += Environment.NewLine + details;
+                throw new Exception(message);
             }
+        }
+
+        private const int MaxErrorLines = 5;
+
+        /// <summary>
+        /// Builds the FFmpeg command line. Other containers use FFmpeg's default stream selection (one video,
+        /// one audio). MOV output keeps as much of the source as possible:
+        /// - every video and audio track (<c>-map 0:v -map 0:a?</c>);
+        /// - container metadata such as creation time, camera make/model and location, read from the first clip
+        ///   (the concat demuxer doesn't pass it through) and written with <c>use_metadata_tags</c> so
+        ///   non-standard keys like <c>com.apple.quicktime.*</c> survive;
+        /// - the timecode track, which the MOV muxer rebuilds from the video stream's timecode tag.
+        /// </summary>
+        public static string BuildArguments(string fileListPath, string firstInputFile, string outputFileName)
+        {
+            var concatInput = $"-y -f concat -safe 0 -i \"{fileListPath}\"";
+            var output = $"-c copy \"{outputFileName}\" -progress pipe:1 -loglevel error";
+
+            if (!string.Equals(Path.GetExtension(outputFileName), ".mov", StringComparison.OrdinalIgnoreCase))
+                return $"{concatInput} {output}";
+
+            return $"{concatInput} -i \"{firstInputFile}\" -map 0:v -map 0:a? -map_metadata 1 " +
+                   $"-movflags use_metadata_tags {output}";
         }
 
         private void OnProcessingProgressReceived(string data)

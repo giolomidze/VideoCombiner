@@ -74,6 +74,76 @@ public class VideoCombinerTests
         }
     }
 
+    [Theory]
+    [InlineData("out.mov")]
+    [InlineData("OUT.MOV")]
+    public void BuildArguments_MovOutput_KeepsAllTracksAndFirstClipMetadata(string output)
+    {
+        var args = VideoCombiner.BuildArguments("list.txt", "first.MOV", output);
+
+        Assert.Contains("-i \"first.MOV\"", args);
+        Assert.Contains("-map 0:v -map 0:a?", args);
+        Assert.Contains("-map_metadata 1", args);
+        Assert.Contains("-movflags use_metadata_tags", args);
+    }
+
+    [Theory]
+    [InlineData("out.mp4")]
+    [InlineData("out.mkv")]
+    [InlineData("out.webm")]
+    [InlineData("out.avi")]
+    public void BuildArguments_OtherOutput_UsesDefaultStreamSelection(string output)
+    {
+        var args = VideoCombiner.BuildArguments("list.txt", "first.mov", output);
+
+        Assert.DoesNotContain("-map", args);
+        Assert.DoesNotContain("first.mov", args);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CombineVideosAsync_MovClips_ToMov_KeepsTracksTimecodeAndMetadata()
+    {
+        var ffmpeg = FindFfmpeg();
+        if (ffmpeg is null)
+            Assert.Skip("external/ffmpeg.exe not found.");
+
+        var dir = Directory.CreateTempSubdirectory("videocombiner-tests-").FullName;
+        try
+        {
+            // Clips shaped like camera footage: two audio tracks, a timecode track and Apple metadata.
+            const string movExtras =
+                "-f lavfi -i sine=duration=1 -f lavfi -i sine=duration=1:frequency=880 -map 0 -map 1 -map 2 " +
+                "-shortest -timecode 01:00:00:00 -movflags use_metadata_tags " +
+                "-metadata com.apple.quicktime.make=Apple -metadata creation_time=2026-11-01T10:00:00Z";
+            var clipA = Path.Combine(dir, "a.MOV");
+            var clipB = Path.Combine(dir, "b.MOV");
+            await GenerateClipAsync(ffmpeg, clipA, movExtras);
+            await GenerateClipAsync(ffmpeg, clipB, movExtras);
+
+            var output = Path.Combine(dir, "combined.mov");
+            using var combiner = new VideoCombiner(ffmpeg);
+
+            await combiner.CombineVideosAsync([clipA, clipB], output);
+
+            var info = new FileInfo(output);
+            Assert.True(info.Exists, "Combined output file was not created.");
+            Assert.True(info.Length > 0, "Combined output file is empty.");
+
+            // ffmpeg exits non-zero when given an input and no output; the stream listing is still printed.
+            var probe = await RunFfmpegAsync(ffmpeg, $"-hide_banner -i \"{output}\"", expectSuccess: false);
+            Assert.Equal(2, probe.Split("Audio:").Length - 1);
+            Assert.Contains("tmcd", probe);
+            Assert.Contains("timecode        : 01:00:00", probe);
+            Assert.Contains("com.apple.quicktime.make: Apple", probe);
+            Assert.Contains("creation_time   : 2026-11-01T10:00:00", probe);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     private static string? FindFfmpeg()
     {
         // Walk up from the test output folder to the repo root, which holds external/ffmpeg.exe.
@@ -85,10 +155,15 @@ public class VideoCombinerTests
         return null;
     }
 
-    private static async Task GenerateClipAsync(string ffmpeg, string path)
+    private static Task GenerateClipAsync(string ffmpeg, string path, string extraArgs = "")
     {
-        var psi = new ProcessStartInfo(ffmpeg,
-            $"-y -loglevel error -f lavfi -i testsrc=duration=1:size=160x120:rate=10 -pix_fmt yuv420p \"{path}\"")
+        return RunFfmpegAsync(ffmpeg,
+            $"-y -loglevel error -f lavfi -i testsrc=duration=1:size=160x120:rate=10 {extraArgs} -pix_fmt yuv420p \"{path}\"");
+    }
+
+    private static async Task<string> RunFfmpegAsync(string ffmpeg, string arguments, bool expectSuccess = true)
+    {
+        var psi = new ProcessStartInfo(ffmpeg, arguments)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -97,6 +172,8 @@ public class VideoCombinerTests
         using var proc = Process.Start(psi)!;
         var stderr = await proc.StandardError.ReadToEndAsync();
         await proc.WaitForExitAsync();
-        Assert.True(proc.ExitCode == 0, $"ffmpeg failed to generate test clip: {stderr}");
+        if (expectSuccess)
+            Assert.True(proc.ExitCode == 0, $"ffmpeg failed: {stderr}");
+        return stderr;
     }
 }

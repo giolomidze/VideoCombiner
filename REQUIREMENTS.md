@@ -33,7 +33,8 @@ The application allows users to add multiple video files through a drag-and-drop
   - WebM (.webm)
   - MOV (.mov)
 - **FR-2.2**: The application shall reject files with unsupported extensions
-- **FR-2.3**: The application shall output combined videos in MP4 format by default
+- **FR-2.3**: The application shall let the user choose the output container (MP4, MOV, MKV, AVI, WebM); it defaults to the input files' shared format, or MP4 when they differ
+- **FR-2.4**: When the output is MOV, the application shall keep all video and audio tracks, the timecode track, and the first input's container metadata
 
 ### 2.3 Video Combination Functionality
 - **FR-3.1**: The application shall combine multiple video files sequentially into a single output file
@@ -53,8 +54,8 @@ The application allows users to add multiple video files through a drag-and-drop
 
 ### 2.5 Output File Management
 - **FR-5.1**: The application shall prompt the user to select output file location and name
-- **FR-5.2**: The application shall provide a file save dialog with MP4 format filter
-- **FR-5.3**: The application shall set a default output filename ("combined_video.mp4")
+- **FR-5.2**: The application shall provide a file save dialog with a filter for each supported output format, preselecting the default format
+- **FR-5.3**: The application shall set a default output filename of "combined_video" with the default format's extension
 - **FR-5.4**: The application shall validate that at least one video file is selected before allowing combination
 - **FR-5.5**: The application shall clear the video list after successful combination
 - **FR-5.6**: The application shall overwrite an existing output file once the user has confirmed the overwrite in the save dialog
@@ -82,7 +83,7 @@ The application allows users to add multiple video files through a drag-and-drop
 
 ### 3.3 File Format Support
 - **TR-3.1**: Input formats: MP4, AVI, MKV, WebM, MOV
-- **TR-3.2**: Output format: MP4 (default)
+- **TR-3.2**: Output formats: MP4, MOV, MKV, AVI, WebM (default: inputs' shared format, else MP4)
 - **TR-3.3**: The application shall use FFmpeg's concat demuxer format for file list generation
 
 ### 3.4 Process Management

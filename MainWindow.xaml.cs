@@ -44,11 +44,15 @@ namespace VideoCombinerGUI
                 return;
             }
 
+            var defaultExtension = OutputFormat.GetDefaultExtension(_videoFiles);
             var saveFileDialog = new SaveFileDialog
             {
-                Filter = "MP4 files (*.mp4)|*.mp4|All files (*.*)|*.*",
+                Filter = OutputFormat.BuildSaveDialogFilter(),
+                FilterIndex = OutputFormat.GetFilterIndex(defaultExtension),
+                DefaultExt = defaultExtension,
+                AddExtension = true,
                 Title = "Save Combined Video As",
-                FileName = "combined_video.mp4"
+                FileName = "combined_video" + defaultExtension
             };
 
             if (saveFileDialog.ShowDialog() == true)
