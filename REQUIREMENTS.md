@@ -68,6 +68,15 @@ The application allows users to add multiple video files through a drag-and-drop
 - **FR-6.5**: The application shall validate FFmpeg exit codes and report errors appropriately
 - **FR-6.6**: The application shall re-enable the combine button after processing completes or fails
 
+### 2.7 Combined Preview
+- **FR-7.1**: The application shall let the user build a preview of the combined video from the current list
+- **FR-7.2**: The preview shall be produced with the same FFmpeg command as the final output, written to a temporary file in the default output format
+- **FR-7.3**: The application shall play the preview with play/pause, seeking and volume control
+- **FR-7.4**: The application shall show each clip's position in the combined video and let the user jump to a clip's start
+- **FR-7.5**: Changing the list shall cancel any preview build, stop playback and discard the preview
+- **FR-7.6**: The application shall delete preview files when the preview is rebuilt or discarded and when the application closes
+- **FR-7.7**: The combine and build-preview actions shall not run at the same time
+
 ## 3. Technical Requirements
 
 ### 3.1 Platform and Technology Stack
@@ -79,7 +88,8 @@ The application allows users to add multiple video files through a drag-and-drop
 ### 3.2 Dependencies
 - **TR-2.1**: The application requires FFmpeg executable (ffmpeg.exe) to be present in the `external` folder
 - **TR-2.2**: The application shall use TagLib# library for reading video metadata (duration)
-- **TR-2.3**: The application shall have no third-party dependencies beyond FFmpeg and TagLib#
+- **TR-2.3**: The application shall use LibVLCSharp (`LibVLCSharp.WPF`) with the native libvlc package (`VideoLAN.LibVLC.Windows`) for preview playback
+- **TR-2.4**: The application shall have no third-party dependencies beyond FFmpeg, TagLib# and LibVLCSharp/libvlc
 
 ### 3.3 File Format Support
 - **TR-3.1**: Input formats: MP4, AVI, MKV, WebM, MOV
@@ -97,11 +107,10 @@ The application allows users to add multiple video files through a drag-and-drop
 
 ### 4.1 Main Window Layout
 - **UI-1.1**: The application shall display a main window titled "Video Combiner"
-- **UI-1.2**: The main window shall have a default size of 600x400 pixels
-- **UI-1.3**: The window shall use a Grid layout with three rows:
-  - Row 1: Video list area (expandable)
-  - Row 2: Progress display area (auto height)
-  - Row 3: Action buttons area (auto height)
+- **UI-1.2**: The main window shall have a default size of 1100x650 pixels and a minimum size of 800x450
+- **UI-1.3**: The window shall have two resizable columns separated by a splitter:
+  - Left: video list (expandable), progress display and the Combine button
+  - Right: the preview panel
 
 ### 4.2 Video List Display
 - **UI-2.1**: The application shall display added video files in a ListBox component
@@ -124,6 +133,12 @@ The application allows users to add multiple video files through a drag-and-drop
 - **UI-4.2**: The button shall be disabled during video processing
 - **UI-4.3**: The button shall have appropriate padding (10,5) for visual appeal
 - **UI-4.4**: The button shall be enabled after processing completes or fails
+
+### 4.5 Preview Panel
+- **UI-5.1**: The preview panel shall show the video on a black background, with a status line underneath (instructions, build progress, errors)
+- **UI-5.2**: A clip strip shall show one segment per clip, sized by its share of the total duration, labeled with its number and file name, with the current clip highlighted
+- **UI-5.3**: The panel shall provide a seek slider, a Play/Pause button, an elapsed/total time label ("mm:ss / mm:ss"), a volume slider and a "Build Preview" button
+- **UI-5.4**: WPF controls shall not overlap the video area, because the player renders in a native window that would cover them
 
 ## 5. Non-Functional Requirements
 
@@ -157,6 +172,7 @@ The application allows users to add multiple video files through a drag-and-drop
 - **IDR-1.1**: The application shall include FFmpeg executable in the deployment package
 - **IDR-1.2**: FFmpeg executable shall be located in the `external` folder relative to the application executable
 - **IDR-1.3**: The application shall automatically copy FFmpeg to the output directory during build
+- **IDR-1.4**: The build shall copy the x64 and arm64 libvlc binaries (from the `VideoLAN.LibVLC.Windows` package) to `libvlc\win-<arch>`; the x86 copy is turned off
 
 ### 6.2 Prerequisites
 - **IDR-2.1**: Users must have the .NET 8.0 Desktop Runtime installed
@@ -165,8 +181,6 @@ The application allows users to add multiple video files through a drag-and-drop
 ## 7. Future Enhancements (Out of Scope)
 
 The following features are considered for future versions but are not part of the current requirements:
-- Video preview before combining
-- Custom output format selection
 - Video quality/encoding options
 - Batch processing capabilities
 

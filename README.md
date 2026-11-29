@@ -13,6 +13,9 @@ VideoCombiner is a Windows desktop app (C#, WPF, .NET 8) that joins multiple vid
 - MOV output keeps all video and audio tracks, the timecode, and the first clip's metadata (creation time, camera
   make/model, location), so combining iPhone or camera `.MOV` clips into `.mov` keeps that data
 - Shows progress while combining
+- Previews the combined video before you save it. **Build Preview** runs the same lossless join into a temporary
+  file and plays it in the app. You get play/pause, seeking, volume, and a clip strip showing where each clip
+  starts; click a clip to jump to it. Because the preview is the real join, a broken concat shows up there first.
 
 ## Limitations
 
@@ -23,6 +26,8 @@ VideoCombiner is a Windows desktop app (C#, WPF, .NET 8) that joins multiple vid
   the timecode and camera metadata.
 - **Metadata comes from the first clip.** Per-clip metadata (for example each clip's own location) isn't merged.
 - **Windows only**, because it uses WPF.
+- **The preview takes temporary disk space**, about the size of the combined video, in `%TEMP%\VideoCombiner`. It's
+  deleted when the list changes, when you rebuild the preview, or when you close the app.
 
 ## Prerequisites
 
@@ -31,6 +36,8 @@ VideoCombiner is a Windows desktop app (C#, WPF, .NET 8) that joins multiple vid
   (to run a prebuilt copy)
 
 FFmpeg is included at `external/ffmpeg.exe` and the build copies it next to the app, so you don't need to install it.
+The video player (libvlc) comes from NuGet and is copied to `libvlc\win-x64` and `libvlc\win-arm64` on build, so VLC
+doesn't need to be installed either.
 
 ## Build and run
 
@@ -54,10 +61,12 @@ In VS Code (with the C# Dev Kit extension), press **F5** to build and debug the 
 1. Launch the application.
 2. Drag and drop video files onto the list.
 3. Arrange them in the order you want: use ↑/↓ or drag an item onto another to move it, and ✕ to remove it.
-4. Click **Combine Videos**.
-5. Choose a location, file name and format for the output. The default is `combined_video` with your clips' shared
+4. Optionally, click **Build Preview** to watch the combined result. Changing the list discards the preview; build it
+   again to see the new order.
+5. Click **Combine Videos**.
+6. Choose a location, file name and format for the output. The default is `combined_video` with your clips' shared
    extension (for example `combined_video.mov` for a batch of `.MOV` files), or `.mp4` if they differ.
-6. Wait for the progress bar to finish. A confirmation appears when it's done, and the list is cleared.
+7. Wait for the progress bar to finish. A confirmation appears when it's done, and the list is cleared.
 
 ## Tests
 
@@ -67,8 +76,9 @@ Tests live in `tests/VideoCombinerGUI.Tests` and use xUnit v3.
 dotnet test VideoCombinerGUI.sln
 ```
 
-The suite includes an integration test that generates two short clips with the bundled FFmpeg and combines them. It
-is tagged `Category=Integration` and skips itself if `external/ffmpeg.exe` is missing. To run only the fast unit
+The suite includes integration tests that generate short clips with the bundled FFmpeg and combine, cancel and
+preview them. They are tagged `Category=Integration` and skip themselves if `external/ffmpeg.exe` is missing. The
+LibVLC player UI has no automated tests. To run only the fast unit
 tests:
 
 ```
@@ -79,8 +89,10 @@ dotnet test VideoCombinerGUI.sln --filter "Category!=Integration"
 
 | Path                      | Purpose                                                     |
 |---------------------------|-------------------------------------------------------------|
-| `MainWindow.xaml(.cs)`    | UI: drag-and-drop list, progress bar, combine button        |
+| `MainWindow.xaml(.cs)`    | UI: drag-and-drop list, progress bar, combine button, player |
 | `VideoCombiner.cs`        | Core logic: reads durations, runs FFmpeg, reports progress  |
+| `PreviewService.cs`       | Builds the temporary preview file and deletes it            |
+| `PreviewTimeline.cs`      | Maps clips onto the combined timeline (clip strip, labels)  |
 | `OutputFormat.cs`         | Output container choices and the default format for a batch |
 | `FFmpegProgressParser.cs` | Parses FFmpeg `time=` output into a progress percentage     |
 | `external/ffmpeg.exe`     | Bundled FFmpeg binary                                       |
@@ -92,6 +104,8 @@ dotnet test VideoCombinerGUI.sln --filter "Category!=Integration"
 
 - [FFmpeg](https://ffmpeg.org/) for video processing (bundled)
 - [TagLib#](https://github.com/mono/taglib-sharp) (NuGet `TagLibSharp`) for reading video durations
+- [LibVLCSharp](https://github.com/videolan/libvlcsharp) (NuGet `LibVLCSharp.WPF`) and libvlc (NuGet
+  `VideoLAN.LibVLC.Windows`) for the preview player. Both are LGPL-2.1-or-later.
 
 ## Contributing
 

@@ -15,7 +15,7 @@ public class VideoCombinerTests
     {
         using var combiner = new VideoCombiner("ffmpeg.exe");
 
-        await Assert.ThrowsAsync<ArgumentNullException>(() => combiner.CombineVideosAsync(null!, "out.mp4"));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => combiner.CombineVideosAsync(null!, "out.mp4", TestContext.Current.CancellationToken));
     }
 
     [Theory]
@@ -25,7 +25,7 @@ public class VideoCombinerTests
     {
         using var combiner = new VideoCombiner("ffmpeg.exe");
 
-        await Assert.ThrowsAsync<ArgumentException>(() => combiner.CombineVideosAsync(["a.mp4"], output));
+        await Assert.ThrowsAsync<ArgumentException>(() => combiner.CombineVideosAsync(["a.mp4"], output, TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -35,7 +35,7 @@ public class VideoCombinerTests
         using var combiner = new VideoCombiner(missing);
 
         var ex = await Assert.ThrowsAsync<FileNotFoundException>(
-            () => combiner.CombineVideosAsync(["a.mp4", "b.mp4"], "out.mp4"));
+            () => combiner.CombineVideosAsync(["a.mp4", "b.mp4"], "out.mp4", TestContext.Current.CancellationToken));
         Assert.Equal(missing, ex.FileName);
     }
 
@@ -60,7 +60,7 @@ public class VideoCombinerTests
             using var combiner = new VideoCombiner(ffmpeg);
             combiner.ProcessingProgressChanged += p => { lock (progress) progress.Add(p); };
 
-            await combiner.CombineVideosAsync([clipA, clipB], output);
+            await combiner.CombineVideosAsync([clipA, clipB], output, TestContext.Current.CancellationToken);
 
             var info = new FileInfo(output);
             Assert.True(info.Exists, "Combined output file was not created.");
@@ -124,7 +124,7 @@ public class VideoCombinerTests
             var output = Path.Combine(dir, "combined.mov");
             using var combiner = new VideoCombiner(ffmpeg);
 
-            await combiner.CombineVideosAsync([clipA, clipB], output);
+            await combiner.CombineVideosAsync([clipA, clipB], output, TestContext.Current.CancellationToken);
 
             var info = new FileInfo(output);
             Assert.True(info.Exists, "Combined output file was not created.");
@@ -144,7 +144,65 @@ public class VideoCombinerTests
         }
     }
 
-    private static string? FindFfmpeg()
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CombineVideosAsync_Cancelled_ThrowsAndLeavesNoOutput()
+    {
+        var ffmpeg = FindFfmpeg();
+        if (ffmpeg is null)
+            Assert.Skip("external/ffmpeg.exe not found.");
+
+        var dir = Directory.CreateTempSubdirectory("videocombiner-tests-").FullName;
+        try
+        {
+            var clipA = Path.Combine(dir, "a.mp4");
+            var clipB = Path.Combine(dir, "b.mp4");
+            await GenerateClipAsync(ffmpeg, clipA);
+            await GenerateClipAsync(ffmpeg, clipB);
+
+            var output = Path.Combine(dir, "combined.mp4");
+            using var combiner = new VideoCombiner(ffmpeg);
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => combiner.CombineVideosAsync([clipA, clipB], output, cts.Token));
+            Assert.False(File.Exists(output), "Cancelled combine left a partial output file.");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task GetClipDurations_ReturnsEachClipsDuration_AndZeroForUnreadable()
+    {
+        var ffmpeg = FindFfmpeg();
+        if (ffmpeg is null)
+            Assert.Skip("external/ffmpeg.exe not found.");
+
+        var dir = Directory.CreateTempSubdirectory("videocombiner-tests-").FullName;
+        try
+        {
+            var clip = Path.Combine(dir, "a.mp4");
+            await GenerateClipAsync(ffmpeg, clip);
+            var missing = Path.Combine(dir, "missing.mp4");
+
+            var durations = VideoCombiner.GetClipDurations([clip, missing]);
+
+            Assert.Equal(2, durations.Count);
+            Assert.InRange(durations[0].TotalSeconds, 0.9, 1.1);
+            Assert.Equal(TimeSpan.Zero, durations[1]);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    internal static string? FindFfmpeg()
     {
         // Walk up from the test output folder to the repo root, which holds external/ffmpeg.exe.
         for (var d = new DirectoryInfo(AppContext.BaseDirectory); d != null; d = d.Parent)
@@ -155,7 +213,7 @@ public class VideoCombinerTests
         return null;
     }
 
-    private static Task GenerateClipAsync(string ffmpeg, string path, string extraArgs = "")
+    internal static Task GenerateClipAsync(string ffmpeg, string path, string extraArgs = "")
     {
         return RunFfmpegAsync(ffmpeg,
             $"-y -loglevel error -f lavfi -i testsrc=duration=1:size=160x120:rate=10 {extraArgs} -pix_fmt yuv420p \"{path}\"");

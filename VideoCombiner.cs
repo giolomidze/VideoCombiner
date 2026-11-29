@@ -19,20 +19,27 @@ namespace VideoCombinerGUI
             _ffmpegPath = ffmpegPath ?? throw new ArgumentNullException(nameof(ffmpegPath));
         }
 
-        public async Task CombineVideosAsync(IEnumerable<string> videoFiles, string outputFileName)
+        public async Task CombineVideosAsync(IEnumerable<string> videoFiles, string outputFileName,
+            CancellationToken cancellationToken = default)
         {
             if (videoFiles == null) throw new ArgumentNullException(nameof(videoFiles));
             if (string.IsNullOrWhiteSpace(outputFileName))
                 throw new ArgumentException("Output file name cannot be empty.", nameof(outputFileName));
 
-            _totalDuration = await CalculateTotalDurationAsync(videoFiles);
+            var files = videoFiles.ToList();
+            _totalDuration = GetClipDurations(files).Sum(d => d.TotalSeconds);
 
-            var tempFileList = await CreateTempFileListAsync(videoFiles);
+            var tempFileList = await CreateTempFileListAsync(files);
 
             try
             {
-                await RunFfmpegProcessAsync(tempFileList, videoFiles.FirstOrDefault() ?? "", outputFileName);
-                await MonitorProcessingProgressAsync(outputFileName);
+                await RunFfmpegProcessAsync(tempFileList, files.FirstOrDefault() ?? "", outputFileName, cancellationToken);
+                await MonitorProcessingProgressAsync(outputFileName, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                TryDelete(outputFileName);
+                throw;
             }
             finally
             {
@@ -40,23 +47,41 @@ namespace VideoCombinerGUI
             }
         }
 
-        private Task<double> CalculateTotalDurationAsync(IEnumerable<string> videoFiles)
+        /// <summary>
+        /// Duration of each file, in order. A file whose duration can't be read counts as zero.
+        /// </summary>
+        public static IReadOnlyList<TimeSpan> GetClipDurations(IEnumerable<string> videoFiles)
         {
-            double totalDuration = 0;
+            var durations = new List<TimeSpan>();
             foreach (var file in videoFiles)
             {
                 try
                 {
                     using var tagFile = TagLib.File.Create(file);
-                    totalDuration += tagFile.Properties.Duration.TotalSeconds;
+                    durations.Add(tagFile.Properties.Duration);
                 }
                 catch (Exception ex)
                 {
                     Console.WriteLine($"Error reading file {file}: {ex.Message}");
+                    durations.Add(TimeSpan.Zero);
                 }
             }
 
-            return Task.FromResult(totalDuration);
+            return durations;
+        }
+
+        private static void TryDelete(string path)
+        {
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
         }
 
         private async Task<string> CreateTempFileListAsync(IEnumerable<string> videoFiles)
@@ -71,7 +96,8 @@ namespace VideoCombinerGUI
             return tempFileList;
         }
 
-        private async Task RunFfmpegProcessAsync(string tempFileList, string firstInputFile, string outputFileName)
+        private async Task RunFfmpegProcessAsync(string tempFileList, string firstInputFile, string outputFileName,
+            CancellationToken cancellationToken)
         {
             if (!File.Exists(_ffmpegPath))
             {
@@ -108,7 +134,24 @@ namespace VideoCombinerGUI
             _ffmpegProcess.BeginOutputReadLine();
             _ffmpegProcess.BeginErrorReadLine();
 
-            await _ffmpegProcess.WaitForExitAsync();
+            // Kill FFmpeg from the cancellation callback itself, so it stops even if nothing awaits this method
+            // any more (for example, when the window closes mid-build).
+            var process = _ffmpegProcess;
+            await using (cancellationToken.Register(() => KillProcess(process)))
+            {
+                try
+                {
+                    await process.WaitForExitAsync(cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    await process.WaitForExitAsync(CancellationToken.None);
+                    throw;
+                }
+            }
+
+            // If the kill won the race, the wait completes normally; report a cancel, not an FFmpeg error.
+            cancellationToken.ThrowIfCancellationRequested();
 
             if (_ffmpegProcess.ExitCode != 0)
             {
@@ -121,6 +164,18 @@ namespace VideoCombinerGUI
         }
 
         private const int MaxErrorLines = 5;
+
+        private static void KillProcess(Process process)
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            {
+                // Already exited.
+            }
+        }
 
         /// <summary>
         /// Builds the FFmpeg command line. Other containers use FFmpeg's default stream selection (one video,
@@ -158,7 +213,7 @@ namespace VideoCombinerGUI
             }
         }
 
-        private async Task MonitorProcessingProgressAsync(string outputFileName)
+        private async Task MonitorProcessingProgressAsync(string outputFileName, CancellationToken cancellationToken)
         {
             const int refreshInterval = 500; // milliseconds
             var fileInfo = new FileInfo(outputFileName);
@@ -166,7 +221,7 @@ namespace VideoCombinerGUI
 
             while ((_ffmpegProcess != null && !_ffmpegProcess.HasExited) || previousSize != fileInfo.Length)
             {
-                await Task.Delay(refreshInterval);
+                await Task.Delay(refreshInterval, cancellationToken);
                 fileInfo.Refresh();
 
                 if (previousSize != fileInfo.Length)
