@@ -76,8 +76,10 @@
                            TextTrimming="CharacterEllipsis" />
             </DockPanel>
 
-            <!-- One segment per clip, sized by its share of the total duration; click to jump to it. -->
-            <Grid x:Name="ClipStrip" Grid.Row="2" Height="28" Margin="0,6,0,0" />
+            <!-- One segment per clip, positioned on the seek slider's own scale so each clip starts exactly
+                 above the slider position of its first frame; click to jump to it. -->
+            <Canvas x:Name="ClipStrip" Grid.Row="2" Height="28" Margin="0,6,0,0" ClipToBounds="True"
+                    SizeChanged="ClipStrip_SizeChanged" />
 
             <Slider x:Name="SeekSlider" Grid.Row="3" Margin="0,4,0,0" Minimum="0" Maximum="1"
                     IsMoveToPointEnabled="True" IsEnabled="False"

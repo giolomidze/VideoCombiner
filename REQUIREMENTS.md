@@ -40,7 +40,7 @@ The application allows users to add multiple video files through a drag-and-drop
 - **FR-3.1**: The application shall combine multiple video files sequentially into a single output file
 - **FR-3.2**: The application shall use FFmpeg's concat demuxer for efficient video combination
 - **FR-3.3**: The application shall preserve video quality by using stream copy (no re-encoding); input videos must therefore share the same codec, resolution and frame rate, and mismatched inputs cause processing to fail
-- **FR-3.4**: The application shall calculate total duration of all input videos before processing
+- **FR-3.4**: The application shall calculate total duration of all input videos before processing, reading each duration with FFprobe
 - **FR-3.5**: The application shall create a temporary file list for FFmpeg processing
 - **FR-3.6**: The application shall clean up temporary files after processing completes
 
@@ -72,9 +72,9 @@ The application allows users to add multiple video files through a drag-and-drop
 - **FR-7.1**: The application shall let the user build a preview of the combined video from the current list
 - **FR-7.2**: The preview shall be produced with the same FFmpeg command as the final output, written to a temporary file in the default output format
 - **FR-7.3**: The application shall play the preview with play/pause, seeking and volume control
-- **FR-7.4**: The application shall show each clip's position in the combined video and let the user jump to a clip's start
+- **FR-7.4**: The application shall show each clip's position in the combined video, at the clip's exact start time (the FFprobe duration of the clips before it), and let the user jump to a clip's start
 - **FR-7.5**: Changing the list shall cancel any preview build, stop playback and discard the preview
-- **FR-7.6**: The application shall delete preview files when the preview is rebuilt or discarded and when the application closes
+- **FR-7.6**: The application shall delete preview files when the preview is rebuilt or discarded and when the application closes; preview files left by an instance that was killed shall be deleted at the next start
 - **FR-7.7**: The combine and build-preview actions shall not run at the same time
 
 ## 3. Technical Requirements
@@ -86,10 +86,10 @@ The application allows users to add multiple video files through a drag-and-drop
 - **TR-1.4**: The application shall use C# programming language
 
 ### 3.2 Dependencies
-- **TR-2.1**: The application requires FFmpeg executable (ffmpeg.exe) to be present in the `external` folder
-- **TR-2.2**: The application shall use TagLib# library for reading video metadata (duration)
+- **TR-2.1**: The application requires FFmpeg executables (ffmpeg.exe and ffprobe.exe, from the same build) to be present in the `external` folder
+- **TR-2.2**: The application shall read clip durations with FFprobe (`-show_entries format=duration -unit`)
 - **TR-2.3**: The application shall use LibVLCSharp (`LibVLCSharp.WPF`) with the native libvlc package (`VideoLAN.LibVLC.Windows`) for preview playback
-- **TR-2.4**: The application shall have no third-party dependencies beyond FFmpeg, TagLib# and LibVLCSharp/libvlc
+- **TR-2.4**: The application shall have no third-party dependencies beyond FFmpeg/FFprobe and LibVLCSharp/libvlc
 
 ### 3.3 File Format Support
 - **TR-3.1**: Input formats: MP4, AVI, MKV, WebM, MOV
@@ -136,7 +136,7 @@ The application allows users to add multiple video files through a drag-and-drop
 
 ### 4.5 Preview Panel
 - **UI-5.1**: The preview panel shall show the video on a black background, with a status line underneath (instructions, build progress, errors)
-- **UI-5.2**: A clip strip shall show one segment per clip, sized by its share of the total duration, labeled with its number and file name, with the current clip highlighted
+- **UI-5.2**: A clip strip shall show one segment per clip, aligned with the seek slider so each segment starts above the slider position of the clip's start, labeled with its number and file name, with the current clip highlighted
 - **UI-5.3**: The panel shall provide a seek slider, a Play/Pause button, an elapsed/total time label ("mm:ss / mm:ss"), a volume slider and a "Build Preview" button
 - **UI-5.4**: WPF controls shall not overlap the video area, because the player renders in a native window that would cover them
 
@@ -169,9 +169,9 @@ The application allows users to add multiple video files through a drag-and-drop
 ## 6. Installation and Deployment Requirements
 
 ### 6.1 Distribution
-- **IDR-1.1**: The application shall include FFmpeg executable in the deployment package
-- **IDR-1.2**: FFmpeg executable shall be located in the `external` folder relative to the application executable
-- **IDR-1.3**: The application shall automatically copy FFmpeg to the output directory during build
+- **IDR-1.1**: The application shall include the FFmpeg and FFprobe executables in the deployment package
+- **IDR-1.2**: The FFmpeg and FFprobe executables shall be located in the `external` folder relative to the application executable
+- **IDR-1.3**: The application shall automatically copy FFmpeg and FFprobe to the output directory during build
 - **IDR-1.4**: The build shall copy the x64 and arm64 libvlc binaries (from the `VideoLAN.LibVLC.Windows` package) to `libvlc\win-<arch>`; the x86 copy is turned off
 
 ### 6.2 Prerequisites

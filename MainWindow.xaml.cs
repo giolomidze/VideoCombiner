@@ -406,12 +406,17 @@ namespace VideoCombinerGUI
             {
                 var (path, segments) = await _previewService.BuildAsync(_videoFiles.ToList(), cts.Token);
 
+                // Until the player reports the file's length, scale the slider by the probed total.
+                var total = segments.Aggregate(TimeSpan.Zero, (sum, seg) => sum + seg.Duration);
+                _lengthMs = (long)total.TotalMilliseconds;
+                SeekSlider.Maximum = Math.Max(1, _lengthMs);
+                UpdateTimeDisplay(0);
+
                 _segments = segments;
                 RenderClipStrip();
                 _media = new Media(_libVlc, new Uri(path));
                 _player.Play(_media);
 
-                var total = segments.Aggregate(TimeSpan.Zero, (sum, seg) => sum + seg.Duration);
                 PreviewStatusText.Text =
                     $"Preview: {segments.Count} clip{(segments.Count == 1 ? "" : "s")}, {PreviewTimeline.FormatTime(total)}";
             }
@@ -490,23 +495,17 @@ namespace VideoCombinerGUI
         private void RenderClipStrip()
         {
             ClipStrip.Children.Clear();
-            ClipStrip.ColumnDefinitions.Clear();
             _segmentViews.Clear();
 
             for (var i = 0; i < _segments.Count; i++)
             {
                 var segment = _segments[i];
-                ClipStrip.ColumnDefinitions.Add(new ColumnDefinition
-                {
-                    Width = new GridLength(segment.Fraction, GridUnitType.Star)
-                });
-
                 var view = new Border
                 {
                     Background = SegmentBrushes[i % SegmentBrushes.Length],
                     BorderBrush = SegmentBorderBrush,
                     BorderThickness = new Thickness(1),
-                    Margin = new Thickness(0, 0, 1, 0),
+                    Height = ClipStrip.Height,
                     Cursor = Cursors.Hand,
                     ToolTip = $"{i + 1}. {segment.Name}\n" +
                               $"{PreviewTimeline.FormatTime(segment.Start)} – {PreviewTimeline.FormatTime(segment.End)}" +
@@ -520,16 +519,55 @@ namespace VideoCombinerGUI
                     },
                 };
                 view.MouseLeftButtonUp += (_, _) => Seek((long)segment.Start.TotalMilliseconds);
-                Grid.SetColumn(view, i);
                 ClipStrip.Children.Add(view);
                 _segmentViews.Add(view);
             }
+
+            LayoutClipStrip();
         }
+
+        /// <summary>
+        /// Places each clip on the same scale and pixel range the seek slider uses, so a clip's left edge sits
+        /// exactly where the slider thumb is when playback reaches that clip.
+        /// </summary>
+        private void LayoutClipStrip()
+        {
+            if (_segmentViews.Count == 0) return;
+
+            var (trackLeft, trackWidth) = GetSeekTrackRange();
+            var scale = TimeSpan.FromMilliseconds(SeekSlider.Maximum);
+            for (var i = 0; i < _segmentViews.Count; i++)
+            {
+                var (left, width) = PreviewTimeline.Place(_segments[i], scale, trackLeft, trackWidth);
+                Canvas.SetLeft(_segmentViews[i], left);
+                _segmentViews[i].Width = Math.Max(0, width - 1); // 1px gap between clips
+            }
+        }
+
+        /// <summary>
+        /// Pixel range, in clip-strip coordinates, that the slider maps its Minimum..Maximum onto. WPF's
+        /// <see cref="Track"/> (the Slider template part PART_Track) moves the thumb's centre from half a thumb
+        /// in from the left edge to half a thumb in from the right edge.
+        /// </summary>
+        private (double Left, double Width) GetSeekTrackRange()
+        {
+            if (SeekSlider.Template?.FindName("PART_Track", SeekSlider) is Track { ActualWidth: > 0 } track)
+            {
+                var origin = track.TranslatePoint(new Point(0, 0), ClipStrip);
+                var thumbWidth = track.Thumb?.ActualWidth ?? 0;
+                return (origin.X + thumbWidth / 2, track.ActualWidth - thumbWidth);
+            }
+
+            return (0, ClipStrip.ActualWidth);
+        }
+
+        private void ClipStrip_SizeChanged(object sender, SizeChangedEventArgs e) => LayoutClipStrip();
 
         private void OnLengthChanged(long lengthMs)
         {
             _lengthMs = lengthMs;
             SeekSlider.Maximum = Math.Max(1, lengthMs);
+            LayoutClipStrip();
             UpdateTimeDisplay((long)SeekSlider.Value);
         }
 

@@ -8,38 +8,62 @@ public class PreviewTimelineTests
         PreviewTimeline.Build(Files, [TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(60)]);
 
     [Fact]
-    public void Build_ComputesCumulativeStartsAndFractions()
+    public void Build_ComputesCumulativeStarts()
     {
         var segments = ThreeClips();
 
         Assert.Equal([TimeSpan.Zero, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(40)], segments.Select(s => s.Start));
-        Assert.Equal([0.1, 0.3, 0.6], segments.Select(s => Math.Round(s.Fraction, 6)));
         Assert.Equal(["a.mp4", "b.mp4", "c.mp4"], segments.Select(s => s.Name));
         Assert.Equal(TimeSpan.FromSeconds(100), segments[^1].End);
     }
 
     [Fact]
-    public void Build_UnreadableClip_GetsZeroWidth()
+    public void Build_UnreadableClip_TakesNoTime()
     {
         var segments = PreviewTimeline.Build(Files,
             [TimeSpan.FromSeconds(10), TimeSpan.Zero, TimeSpan.FromSeconds(10)]);
 
-        Assert.Equal(0, segments[1].Fraction);
+        Assert.Equal(TimeSpan.FromSeconds(10), segments[1].Start);
         Assert.Equal(TimeSpan.FromSeconds(10), segments[2].Start);
-    }
-
-    [Fact]
-    public void Build_AllDurationsUnknown_SplitsEvenly()
-    {
-        var segments = PreviewTimeline.Build(Files, [TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero]);
-
-        Assert.All(segments, s => Assert.Equal(1.0 / 3, s.Fraction, 6));
     }
 
     [Fact]
     public void Build_MismatchedCounts_Throws()
     {
         Assert.Throws<ArgumentException>(() => PreviewTimeline.Build(Files, [TimeSpan.FromSeconds(1)]));
+    }
+
+    [Fact]
+    public void Place_MapsClipsOntoTrackProportionallyToTime()
+    {
+        var segments = ThreeClips();
+        var scale = TimeSpan.FromSeconds(100);
+
+        // Track starts 5px in and is 400px wide, like a slider with a 10px thumb in a 410px control.
+        Assert.Equal((5.0, 40.0), PreviewTimeline.Place(segments[0], scale, 5, 400));
+        Assert.Equal((45.0, 120.0), PreviewTimeline.Place(segments[1], scale, 5, 400));
+        Assert.Equal((165.0, 240.0), PreviewTimeline.Place(segments[2], scale, 5, 400));
+    }
+
+    [Fact]
+    public void Place_ClipsPartsBeyondScale()
+    {
+        var segments = ThreeClips();
+
+        // The player reports 90s for a 100s timeline: the last clip is cut at the track's end.
+        var (left, width) = PreviewTimeline.Place(segments[2], TimeSpan.FromSeconds(90), 0, 900);
+
+        Assert.Equal(400, left, 6);
+        Assert.Equal(500, width, 6);
+    }
+
+    [Fact]
+    public void Place_NoScaleOrWidth_ReturnsZeroWidth()
+    {
+        var segment = ThreeClips()[1];
+
+        Assert.Equal(0, PreviewTimeline.Place(segment, TimeSpan.Zero, 0, 400).Width);
+        Assert.Equal(0, PreviewTimeline.Place(segment, TimeSpan.FromSeconds(100), 0, 0).Width);
     }
 
     [Theory]

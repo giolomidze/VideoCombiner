@@ -11,7 +11,7 @@
     </PropertyGroup>
 
     <ItemGroup>
-        <None Update="external\ffmpeg.exe">
+        <None Update="external\ffmpeg.exe;external\ffprobe.exe">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </None>
     </ItemGroup>
@@ -25,7 +25,6 @@
 
     <ItemGroup>
       <PackageReference Include="LibVLCSharp.WPF" Version="3.10.2" />
-      <PackageReference Include="TagLibSharp" Version="2.3.0" />
       <PackageReference Include="VideoLAN.LibVLC.Windows" Version="3.0.24" />
     </ItemGroup>
 

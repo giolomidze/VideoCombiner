@@ -177,7 +177,7 @@ public class VideoCombinerTests
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task GetClipDurations_ReturnsEachClipsDuration_AndZeroForUnreadable()
+    public async Task GetClipDurationsAsync_ReadsMp4AndMov_AndZeroForUnreadable()
     {
         var ffmpeg = FindFfmpeg();
         if (ffmpeg is null)
@@ -186,20 +186,95 @@ public class VideoCombinerTests
         var dir = Directory.CreateTempSubdirectory("videocombiner-tests-").FullName;
         try
         {
-            var clip = Path.Combine(dir, "a.mp4");
-            await GenerateClipAsync(ffmpeg, clip);
+            var mp4 = Path.Combine(dir, "a.mp4");
+            var mov = Path.Combine(dir, "b.MOV"); // TagLib# couldn't read .mov, which collapsed the timeline
+            await GenerateClipAsync(ffmpeg, mp4);
+            await GenerateClipAsync(ffmpeg, mov);
             var missing = Path.Combine(dir, "missing.mp4");
+            using var combiner = new VideoCombiner(ffmpeg);
 
-            var durations = VideoCombiner.GetClipDurations([clip, missing]);
+            var durations = await combiner.GetClipDurationsAsync([mp4, mov, missing],
+                TestContext.Current.CancellationToken);
 
-            Assert.Equal(2, durations.Count);
-            Assert.InRange(durations[0].TotalSeconds, 0.9, 1.1);
-            Assert.Equal(TimeSpan.Zero, durations[1]);
+            Assert.Equal(3, durations.Count);
+            Assert.Equal(1.0, durations[0].TotalSeconds, 3);
+            Assert.Equal(1.0, durations[1].TotalSeconds, 3);
+            Assert.Equal(TimeSpan.Zero, durations[2]);
         }
         finally
         {
             Directory.Delete(dir, recursive: true);
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task GetClipDurationsAsync_SumMatchesCombinedOutput()
+    {
+        var ffmpeg = FindFfmpeg();
+        if (ffmpeg is null)
+            Assert.Skip("external/ffmpeg.exe not found.");
+
+        var dir = Directory.CreateTempSubdirectory("videocombiner-tests-").FullName;
+        try
+        {
+            var clips = new[] { Path.Combine(dir, "a.MOV"), Path.Combine(dir, "b.MOV"), Path.Combine(dir, "c.MOV") };
+            foreach (var clip in clips) await GenerateClipAsync(ffmpeg, clip);
+            var output = Path.Combine(dir, "combined.mov");
+            using var combiner = new VideoCombiner(ffmpeg);
+            var ct = TestContext.Current.CancellationToken;
+
+            var durations = await combiner.GetClipDurationsAsync(clips, ct);
+            await combiner.CombineVideosAsync(clips, output, ct);
+            var combined = (await combiner.GetClipDurationsAsync([output], ct))[0];
+
+            // The concat demuxer starts each clip where the previous one's duration ends, so the clip starts
+            // shown on the timeline add up to the combined length.
+            var sum = durations.Aggregate(TimeSpan.Zero, (a, d) => a + d);
+            Assert.Equal(sum.TotalSeconds, combined.TotalSeconds, 2);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task GetClipDurationsAsync_MissingFfprobe_ThrowsFileNotFound()
+    {
+        var dir = Directory.CreateTempSubdirectory("videocombiner-tests-").FullName;
+        try
+        {
+            using var combiner = new VideoCombiner(Path.Combine(dir, "ffmpeg.exe"));
+
+            var ex = await Assert.ThrowsAsync<FileNotFoundException>(
+                () => combiner.GetClipDurationsAsync(["a.mp4"], TestContext.Current.CancellationToken));
+            Assert.Equal(Path.Combine(dir, "ffprobe.exe"), ex.FileName);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("12.345000 s\r\n", 12.345)]
+    [InlineData("0.040000 s", 0.04)]
+    [InlineData("3600.500000 s", 3600.5)]
+    public void ParseProbeDuration_ReadsSeconds(string output, double expectedSeconds)
+    {
+        Assert.Equal(expectedSeconds, VideoCombiner.ParseProbeDuration(output).TotalSeconds, 6);
+    }
+
+    [Theory]
+    [InlineData("N/A")]
+    [InlineData("")]
+    [InlineData("12.3")]       // no unit: don't guess
+    [InlineData("12.3 ms")]    // unexpected unit
+    [InlineData("-1.000000 s")]
+    public void ParseProbeDuration_UnknownOrInvalid_ReturnsZero(string output)
+    {
+        Assert.Equal(TimeSpan.Zero, VideoCombiner.ParseProbeDuration(output));
     }
 
     internal static string? FindFfmpeg()

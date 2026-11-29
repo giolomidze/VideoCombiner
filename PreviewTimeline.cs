@@ -5,8 +5,7 @@ namespace VideoCombinerGUI;
 /// <summary>
 /// One source clip's place in the combined video.
 /// </summary>
-/// <param name="Fraction">Share of the total duration (0–1), used as the clip's width in the clip strip.</param>
-public record ClipSegment(string Path, string Name, TimeSpan Start, TimeSpan Duration, double Fraction)
+public record ClipSegment(string Path, string Name, TimeSpan Start, TimeSpan Duration)
 {
     public TimeSpan End => Start + Duration;
     public string DurationText => PreviewTimeline.FormatTime(Duration);
@@ -22,18 +21,32 @@ public static class PreviewTimeline
         if (files.Count != durations.Count)
             throw new ArgumentException("Each file needs exactly one duration.", nameof(durations));
 
-        var total = durations.Aggregate(TimeSpan.Zero, (sum, d) => sum + d);
         var segments = new List<ClipSegment>(files.Count);
         var start = TimeSpan.Zero;
 
         for (var i = 0; i < files.Count; i++)
         {
-            var fraction = total > TimeSpan.Zero ? durations[i] / total : 1.0 / files.Count;
-            segments.Add(new ClipSegment(files[i], Path.GetFileName(files[i]), start, durations[i], fraction));
+            segments.Add(new ClipSegment(files[i], Path.GetFileName(files[i]), start, durations[i]));
             start += durations[i];
         }
 
         return segments;
+    }
+
+    /// <summary>
+    /// Horizontal placement of a clip on a seek bar whose value runs from 0 to <paramref name="scale"/>
+    /// (both in the same time unit as the clip). <paramref name="trackLeft"/> and <paramref name="trackWidth"/>
+    /// are the pixel positions of value 0 and of the whole range, so a clip starts exactly where the seek bar
+    /// puts that time. Parts beyond the scale are clipped.
+    /// </summary>
+    public static (double Left, double Width) Place(ClipSegment segment, TimeSpan scale, double trackLeft,
+        double trackWidth)
+    {
+        if (scale <= TimeSpan.Zero || trackWidth <= 0) return (trackLeft, 0);
+
+        double ToX(TimeSpan t) => trackLeft + Math.Clamp(t / scale, 0, 1) * trackWidth;
+        var left = ToX(segment.Start);
+        return (left, ToX(segment.End) - left);
     }
 
     /// <summary>

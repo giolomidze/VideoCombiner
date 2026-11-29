@@ -27,7 +27,9 @@ namespace VideoCombinerGUI
                 throw new ArgumentException("Output file name cannot be empty.", nameof(outputFileName));
 
             var files = videoFiles.ToList();
-            _totalDuration = GetClipDurations(files).Sum(d => d.TotalSeconds);
+            if (!File.Exists(_ffmpegPath))
+                throw new FileNotFoundException("FFmpeg executable not found.", _ffmpegPath);
+            _totalDuration = (await GetClipDurationsAsync(files, cancellationToken)).Sum(d => d.TotalSeconds);
 
             var tempFileList = await CreateTempFileListAsync(files);
 
@@ -48,26 +50,71 @@ namespace VideoCombinerGUI
         }
 
         /// <summary>
-        /// Duration of each file, in order. A file whose duration can't be read counts as zero.
+        /// ffprobe.exe from the same FFmpeg build, expected next to ffmpeg.exe.
         /// </summary>
-        public static IReadOnlyList<TimeSpan> GetClipDurations(IEnumerable<string> videoFiles)
+        public string FfprobePath => Path.Combine(Path.GetDirectoryName(_ffmpegPath) ?? "", "ffprobe.exe");
+
+        /// <summary>
+        /// Duration of each file, in order, as FFmpeg reads it. A file whose duration can't be read counts as zero.
+        /// <para/>
+        /// The concat demuxer uses each file's duration to place the next one ("each next file starts where the
+        /// previous one finishes", ffmpeg-formats docs). Reading the duration with ffprobe, which uses the same
+        /// libavformat build, gives exactly those clip boundaries.
+        /// </summary>
+        public async Task<IReadOnlyList<TimeSpan>> GetClipDurationsAsync(IEnumerable<string> videoFiles,
+            CancellationToken cancellationToken = default)
         {
-            var durations = new List<TimeSpan>();
-            foreach (var file in videoFiles)
+            if (!File.Exists(FfprobePath))
+                throw new FileNotFoundException("FFprobe executable not found.", FfprobePath);
+
+            return await Task.WhenAll(videoFiles.Select(f => ProbeDurationAsync(f, cancellationToken)));
+        }
+
+        private async Task<TimeSpan> ProbeDurationAsync(string file, CancellationToken cancellationToken)
+        {
+            // -unit appends the unit ("12.345000 s"), so the parser doesn't have to assume seconds.
+            var startInfo = new ProcessStartInfo(FfprobePath)
             {
-                try
-                {
-                    using var tagFile = TagLib.File.Create(file);
-                    durations.Add(tagFile.Properties.Duration);
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"Error reading file {file}: {ex.Message}");
-                    durations.Add(TimeSpan.Zero);
-                }
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            foreach (var arg in new[]
+                     {
+                         "-v", "error", "-unit", "-show_entries", "format=duration",
+                         "-of", "default=noprint_wrappers=1:nokey=1", file
+                     })
+                startInfo.ArgumentList.Add(arg);
+
+            using var process = Process.Start(startInfo)!;
+            await using var _ = cancellationToken.Register(() => KillProcess(process));
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+            var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+            await process.WaitForExitAsync(cancellationToken);
+            var output = await stdoutTask;
+            await stderrTask;
+
+            if (process.ExitCode != 0) return TimeSpan.Zero;
+            return ParseProbeDuration(output);
+        }
+
+        /// <summary>
+        /// Parses ffprobe's <c>format=duration</c> printed with <c>-unit</c>, e.g. "12.345000 s".
+        /// Returns zero for "N/A" or anything unexpected.
+        /// </summary>
+        public static TimeSpan ParseProbeDuration(string output)
+        {
+            var parts = output.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 2 && parts[1] == "s" &&
+                double.TryParse(parts[0], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var seconds) &&
+                seconds > 0 && double.IsFinite(seconds))
+            {
+                return TimeSpan.FromTicks((long)Math.Round(seconds * TimeSpan.TicksPerSecond));
             }
 
-            return durations;
+            return TimeSpan.Zero;
         }
 
         private static void TryDelete(string path)

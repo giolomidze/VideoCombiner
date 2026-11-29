@@ -26,8 +26,10 @@ VideoCombiner is a Windows desktop app (C#, WPF, .NET 8) that joins multiple vid
   the timecode and camera metadata.
 - **Metadata comes from the first clip.** Per-clip metadata (for example each clip's own location) isn't merged.
 - **Windows only**, because it uses WPF.
-- **The preview takes temporary disk space**, about the size of the combined video, in `%TEMP%\VideoCombiner`. It's
-  deleted when the list changes, when you rebuild the preview, or when you close the app.
+- **The preview takes temporary disk space**, about the size of the combined video, in
+  `%TEMP%\VideoCombiner\session-<process id>`. It's deleted when the list changes, when you rebuild the preview, and
+  when you close the app. If the app is killed (or stopped from the debugger), the next launch deletes the leftover
+  folder.
 
 ## Prerequisites
 
@@ -35,7 +37,8 @@ VideoCombiner is a Windows desktop app (C#, WPF, .NET 8) that joins multiple vid
 - [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) or newer (to build), or the .NET 8 Desktop Runtime
   (to run a prebuilt copy)
 
-FFmpeg is included at `external/ffmpeg.exe` and the build copies it next to the app, so you don't need to install it.
+FFmpeg is included at `external/ffmpeg.exe` and `external/ffprobe.exe` (the same gyan.dev build,
+`2024-08-01-git-bcf08c1171-essentials`), and the build copies both next to the app, so you don't need to install it.
 The video player (libvlc) comes from NuGet and is copied to `libvlc\win-x64` and `libvlc\win-arm64` on build, so VLC
 doesn't need to be installed either.
 
@@ -90,12 +93,13 @@ dotnet test VideoCombinerGUI.sln --filter "Category!=Integration"
 | Path                      | Purpose                                                     |
 |---------------------------|-------------------------------------------------------------|
 | `MainWindow.xaml(.cs)`    | UI: drag-and-drop list, progress bar, combine button, player |
-| `VideoCombiner.cs`        | Core logic: reads durations, runs FFmpeg, reports progress  |
+| `VideoCombiner.cs`        | Core logic: probes durations, runs FFmpeg, reports progress |
 | `PreviewService.cs`       | Builds the temporary preview file and deletes it            |
 | `PreviewTimeline.cs`      | Maps clips onto the combined timeline (clip strip, labels)  |
 | `OutputFormat.cs`         | Output container choices and the default format for a batch |
 | `FFmpegProgressParser.cs` | Parses FFmpeg `time=` output into a progress percentage     |
 | `external/ffmpeg.exe`     | Bundled FFmpeg binary                                       |
+| `external/ffprobe.exe`    | Bundled FFprobe (clip durations), from the same build       |
 | `.vscode/`                | VS Code launch config (F5) and build/test tasks             |
 | `tests/`                  | xUnit test project                                          |
 | `REQUIREMENTS.md`         | Functional and non-functional requirements                  |
@@ -103,7 +107,9 @@ dotnet test VideoCombinerGUI.sln --filter "Category!=Integration"
 ## Dependencies
 
 - [FFmpeg](https://ffmpeg.org/) for video processing (bundled)
-- [TagLib#](https://github.com/mono/taglib-sharp) (NuGet `TagLibSharp`) for reading video durations
+- [FFprobe](https://ffmpeg.org/ffprobe.html) for reading clip durations (bundled). The concat demuxer starts each clip
+  where the previous one's duration ends, and ffprobe reads that same duration, so the preview's clip strip and the
+  progress bar match the combined video exactly
 - [LibVLCSharp](https://github.com/videolan/libvlcsharp) (NuGet `LibVLCSharp.WPF`) and libvlc (NuGet
   `VideoLAN.LibVLC.Windows`) for the preview player. Both are LGPL-2.1-or-later.
 
