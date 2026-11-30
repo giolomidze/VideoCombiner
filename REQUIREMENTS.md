@@ -68,14 +68,23 @@ The application allows users to add multiple video files through a drag-and-drop
 - **FR-6.5**: The application shall validate FFmpeg exit codes and report errors appropriately
 - **FR-6.6**: The application shall re-enable the combine button after processing completes or fails
 
-### 2.7 Combined Preview
-- **FR-7.1**: The application shall let the user build a preview of the combined video from the current list
-- **FR-7.2**: The preview shall be produced with the same FFmpeg command as the final output, written to a temporary file in the default output format
-- **FR-7.3**: The application shall play the preview with play/pause, seeking and volume control
-- **FR-7.4**: The application shall show each clip's position in the combined video, at the clip's exact start time (the FFprobe duration of the clips before it), and let the user jump to a clip's start
-- **FR-7.5**: Changing the list shall cancel any preview build, stop playback and discard the preview
-- **FR-7.6**: The application shall delete preview files when the preview is rebuilt or discarded and when the application closes; preview files left by an instance that was killed shall be deleted at the next start
-- **FR-7.7**: The combine and build-preview actions shall not run at the same time
+### 2.7 Sequence Playback
+- **FR-7.1**: The application shall show all clips end to end on one timeline as soon as they have been read
+- **FR-7.2**: The application shall play the sequence straight through, applying every cut, without building a file first
+- **FR-7.3**: While paused, the application shall show the exact frame under the playhead
+- **FR-7.4**: Each piece shall be placed at its exact start in the combined video
+- **FR-7.5**: Playback shall not show frames that have been cut away
+- **FR-7.6**: The application shall mark clips that can't be joined with the first one, explain why, and refuse to combine them
+
+### 2.8 Cutting
+- **FR-8.1**: The user shall be able to set a start and an end point for each clip in the list; the frame shown when the end is set is the last one kept
+- **FR-8.2**: The user shall be able to split a clip at the playhead into two list entries for the same file; removing a piece cuts it out
+- **FR-8.3**: Each clip shall have a cut mode: Snap (default) or Precise
+- **FR-8.4**: Snap cuts shall not re-encode: the start moves back to the nearest clean keyframe (one whose group of frames doesn't reference earlier frames), and the end moves forward to the next keyframe when the video has B-frames (exact otherwise)
+- **FR-8.5**: Precise cuts shall be frame-accurate, re-encoding only the frames between each cut point and the nearest usable keyframe; they shall be available only for 8-bit 4:2:0 H.264, and otherwise explained and disabled
+- **FR-8.6**: Playback and the combined output shall apply every clip's cuts, and the timeline shall show each piece's cut length
+- **FR-8.8**: Edits shall act on the piece under the playhead and be undoable
+- **FR-8.7**: Cuts shall preserve the MOV behaviour of FR-2.4 (all tracks, timecode, first clip's metadata)
 
 ## 3. Technical Requirements
 
@@ -87,14 +96,14 @@ The application allows users to add multiple video files through a drag-and-drop
 
 ### 3.2 Dependencies
 - **TR-2.1**: The application requires FFmpeg executables (ffmpeg.exe and ffprobe.exe, from the same build) to be present in the `external` folder
-- **TR-2.2**: The application shall read clip durations with FFprobe (`-show_entries format=duration -unit`)
-- **TR-2.3**: The application shall use LibVLCSharp (`LibVLCSharp.WPF`) with the native libvlc package (`VideoLAN.LibVLC.Windows`) for preview playback
+- **TR-2.2**: The application shall read clip durations, keyframes (packet flag `K`) and stream info with FFprobe, printed with `-unit`
+- **TR-2.3**: The application shall use LibVLCSharp (`LibVLCSharp.WPF`) with the native libvlc package (`VideoLAN.LibVLC.Windows`) for playback
 - **TR-2.4**: The application shall have no third-party dependencies beyond FFmpeg/FFprobe and LibVLCSharp/libvlc
 
 ### 3.3 File Format Support
 - **TR-3.1**: Input formats: MP4, AVI, MKV, WebM, MOV
 - **TR-3.2**: Output formats: MP4, MOV, MKV, AVI, WebM (default: inputs' shared format, else MP4)
-- **TR-3.3**: The application shall use FFmpeg's concat demuxer format for file list generation
+- **TR-3.3**: The application shall use FFmpeg's concat demuxer format for file list generation; cuts are written as `inpoint` (keyframe presentation time), `outpoint` (the boundary keyframe's decoding time, exactly as probed) and `duration` directives, and paths are quoted per FFmpeg's quoting rules
 
 ### 3.4 Process Management
 - **TR-4.1**: The application shall execute FFmpeg as a separate process
@@ -107,15 +116,15 @@ The application allows users to add multiple video files through a drag-and-drop
 
 ### 4.1 Main Window Layout
 - **UI-1.1**: The application shall display a main window titled "Video Combiner"
-- **UI-1.2**: The main window shall have a default size of 1100x650 pixels and a minimum size of 800x450
+- **UI-1.2**: The main window shall have a default size of 1200x760 pixels and a minimum size of 900x520
 - **UI-1.3**: The window shall have two resizable columns separated by a splitter:
   - Left: video list (expandable), progress display and the Combine button
-  - Right: the preview panel
+  - Right: the player, the timeline and the editing controls
 
 ### 4.2 Video List Display
 - **UI-2.1**: The application shall display added video files in a ListBox component
 - **UI-2.2**: The ListBox shall support drag-and-drop operations
-- **UI-2.3**: The ListBox shall display full file paths of added videos, trimmed with an ellipsis when too long
+- **UI-2.3**: The ListBox shall display each entry's file name and cut range, trimmed with an ellipsis when too long, with the full path in a tooltip
 - **UI-2.4**: The ListBox shall have margins for proper spacing
 - **UI-2.5**: Each list item shall show Move Up (↑), Move Down (↓) and Remove (✕) buttons with tooltips
 - **UI-2.6**: The Move Up button shall be disabled on the first item and the Move Down button on the last item
@@ -134,11 +143,12 @@ The application allows users to add multiple video files through a drag-and-drop
 - **UI-4.3**: The button shall have appropriate padding (10,5) for visual appeal
 - **UI-4.4**: The button shall be enabled after processing completes or fails
 
-### 4.5 Preview Panel
-- **UI-5.1**: The preview panel shall show the video on a black background, with a status line underneath (instructions, build progress, errors)
-- **UI-5.2**: A clip strip shall show one segment per clip, aligned with the seek slider so each segment starts above the slider position of the clip's start, labeled with its number and file name, with the current clip highlighted
-- **UI-5.3**: The panel shall provide a seek slider, a Play/Pause button, an elapsed/total time label ("mm:ss / mm:ss"), a volume slider and a "Build Preview" button
-- **UI-5.4**: WPF controls shall not overlap the video area, because the player renders in a native window that would cover them
+### 4.5 Player and Timeline
+- **UI-5.1**: The timeline shall show one block per piece with its name and source range, a gap at every cut, the playhead in red, and the current piece outlined; pieces of one file share a color and clips that don't match are red
+- **UI-5.2**: The timeline shall share the seek slider's scale; slider ticks mark keyframes
+- **UI-5.3**: The panel shall provide play/pause, frame and keyframe steps, volume, and a time label with milliseconds
+- **UI-5.4**: The panel shall provide Split, Trim start, Trim end, Delete piece, Reset piece, Undo and Snap/Precise, with keyboard shortcuts; the status line shall say when a cut moved to a keyframe
+- **UI-5.5**: WPF content over the video shall be placed in the VideoView's overlay content
 
 ## 5. Non-Functional Requirements
 

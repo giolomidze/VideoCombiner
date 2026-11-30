@@ -2,15 +2,16 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vlc="clr-namespace:LibVLCSharp.WPF;assembly=LibVLCSharp.WPF"
-        Title="Video Combiner" Height="650" Width="1100" MinHeight="450" MinWidth="800">
+        Title="Video Combiner" Height="760" Width="1200" MinHeight="520" MinWidth="900"
+        PreviewKeyDown="Window_PreviewKeyDown">
     <Grid>
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="380" MinWidth="250" />
+            <ColumnDefinition Width="360" MinWidth="250" />
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
-        <!-- Left: clip list and combine -->
+        <!-- Left: clip list (the sequence's order) and combine -->
         <Grid Grid.Column="0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="*" />
@@ -18,27 +19,28 @@
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <ListBox x:Name="VideoListBox" Grid.Row="0" Margin="10,10,5,10" PreviewMouseLeftButtonDown="VideoListBox_PreviewMouseLeftButtonDown" 
+            <ListBox x:Name="VideoListBox" Grid.Row="0" Margin="10,10,5,10" PreviewMouseLeftButtonDown="VideoListBox_PreviewMouseLeftButtonDown"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                      DragOver="VideoListBox_DragOver" Drop="VideoListBox_DropReorder">
                 <ListBox.ItemTemplate>
                     <DataTemplate>
-                        <Grid Margin="2">
+                        <Grid Margin="2" ToolTip="{Binding ToolTipText}">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
-                            <Button Grid.Column="0" Content="↑" Width="30" Height="25" Margin="0,0,2,0" 
-                                    Click="MoveUpButton_Click" Tag="{Binding}" 
+                            <Button Grid.Column="0" Content="↑" Width="30" Height="25" Margin="0,0,2,0"
+                                    Click="MoveUpButton_Click" Tag="{Binding}"
                                     ToolTip="Move Up"/>
-                            <Button Grid.Column="1" Content="↓" Width="30" Height="25" Margin="2,0,2,0" 
-                                    Click="MoveDownButton_Click" Tag="{Binding}" 
+                            <Button Grid.Column="1" Content="↓" Width="30" Height="25" Margin="2,0,2,0"
+                                    Click="MoveDownButton_Click" Tag="{Binding}"
                                     ToolTip="Move Down"/>
-                            <Button Grid.Column="2" Content="✕" Width="30" Height="25" Margin="2,0,5,0" 
-                                    Click="RemoveButton_Click" Tag="{Binding}" 
+                            <Button Grid.Column="2" Content="✕" Width="30" Height="25" Margin="2,0,5,0"
+                                    Click="RemoveButton_Click" Tag="{Binding}"
                                     ToolTip="Remove"/>
-                            <TextBlock Grid.Column="3" Text="{Binding}" VerticalAlignment="Center" 
+                            <TextBlock Grid.Column="3" Text="{Binding DisplayText}" VerticalAlignment="Center"
                                        TextTrimming="CharacterEllipsis"/>
                         </Grid>
                     </DataTemplate>
@@ -55,7 +57,7 @@
 
         <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Stretch" ResizeBehavior="PreviousAndNext" />
 
-        <!-- Right: combined preview. WPF elements stay outside the VideoView (it hosts a native window). -->
+        <!-- Right: player and timeline of the whole sequence -->
         <Grid Grid.Column="2" Margin="5,10,10,10">
             <Grid.RowDefinitions>
                 <RowDefinition Height="*" />
@@ -63,42 +65,82 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
+            <!-- VLC plays; when paused, the exact frame (decoded by FFmpeg) is shown on top, in the VideoView's
+                 overlay content (the documented way to put WPF content over the native video window). -->
             <Border Grid.Row="0" Background="Black">
-                <vlc:VideoView x:Name="PreviewVideoView" Background="Black" />
+                <vlc:VideoView x:Name="PreviewVideoView" Background="Black">
+                    <Grid>
+                        <Image x:Name="StillImage" Stretch="Uniform" Visibility="Collapsed" />
+                        <TextBlock x:Name="EmptyText" Text="Drop video files on the list to start."
+                                   Foreground="Gray" FontSize="16" HorizontalAlignment="Center"
+                                   VerticalAlignment="Center" />
+                    </Grid>
+                </vlc:VideoView>
             </Border>
 
             <DockPanel Grid.Row="1" Margin="0,6,0,0" LastChildFill="True">
                 <TextBlock x:Name="CurrentClipText" DockPanel.Dock="Right" Foreground="Gray"
-                           TextTrimming="CharacterEllipsis" MaxWidth="350" />
-                <TextBlock x:Name="PreviewStatusText" Text="Add videos, then click Build Preview."
-                           TextTrimming="CharacterEllipsis" />
+                           TextTrimming="CharacterEllipsis" MaxWidth="420" />
+                <TextBlock x:Name="PreviewStatusText" TextTrimming="CharacterEllipsis" />
             </DockPanel>
 
-            <!-- One segment per clip, positioned on the seek slider's own scale so each clip starts exactly
-                 above the slider position of its first frame; click to jump to it. -->
-            <Canvas x:Name="ClipStrip" Grid.Row="2" Height="28" Margin="0,6,0,0" ClipToBounds="True"
-                    SizeChanged="ClipStrip_SizeChanged" />
+            <!-- The sequence: one block per list entry (pieces of the same file share a colour), the playhead in red.
+                 Positioned on the seek slider's own scale, so everything lines up with the slider below.
+                 Click to move the playhead. -->
+            <Canvas x:Name="ClipStrip" Grid.Row="2" Height="44" Margin="0,6,0,0" ClipToBounds="True"
+                    Background="#FFF4F4F4" Cursor="Hand"
+                    SizeChanged="ClipStrip_SizeChanged" MouseLeftButtonDown="ClipStrip_MouseLeftButtonDown" />
 
-            <Slider x:Name="SeekSlider" Grid.Row="3" Margin="0,4,0,0" Minimum="0" Maximum="1"
-                    IsMoveToPointEnabled="True" IsEnabled="False"
+            <!-- Ticks mark keyframes: where lossless (Snap) cuts can be made. -->
+            <Slider x:Name="SeekSlider" Grid.Row="3" Margin="0,2,0,0" Minimum="0" Maximum="1"
+                    IsMoveToPointEnabled="True" IsEnabled="False" TickPlacement="TopLeft"
                     ValueChanged="SeekSlider_ValueChanged"
                     Thumb.DragStarted="SeekSlider_DragStarted" Thumb.DragCompleted="SeekSlider_DragCompleted" />
 
             <DockPanel Grid.Row="4" Margin="0,4,0,0" LastChildFill="False">
+                <Button x:Name="PrevFrameButton" Content="◀|" Width="40" Padding="3" Margin="0,0,4,0"
+                        Click="PrevFrameButton_Click" ToolTip="Previous frame (←)" DockPanel.Dock="Left" />
                 <Button x:Name="PlayPauseButton" Content="▶ Play" Width="80" Padding="5,3" IsEnabled="False"
-                        Click="PlayPauseButton_Click" DockPanel.Dock="Left" />
-                <TextBlock x:Name="TimeText" Text="00:00 / 00:00" Margin="10,0" VerticalAlignment="Center"
-                           DockPanel.Dock="Left" />
-                <Button x:Name="BuildPreviewButton" Content="Build Preview" Padding="10,3" IsEnabled="False"
-                        Click="BuildPreviewButton_Click" DockPanel.Dock="Right"
-                        ToolTip="Join the clips into a temporary file (same as Combine) and play it" />
+                        Click="PlayPauseButton_Click" ToolTip="Play / pause (Space)" DockPanel.Dock="Left" />
+                <Button x:Name="NextFrameButton" Content="|▶" Width="40" Padding="3" Margin="4,0,0,0"
+                        Click="NextFrameButton_Click" ToolTip="Next frame (→)" DockPanel.Dock="Left" />
+                <TextBlock x:Name="TimeText" Text="00:00.000 / 00:00" Margin="12,0" VerticalAlignment="Center"
+                           FontFamily="Consolas" DockPanel.Dock="Left" />
                 <Slider x:Name="VolumeSlider" Width="100" Minimum="0" Maximum="100" Value="80"
-                        VerticalAlignment="Center" Margin="0,0,10,0" DockPanel.Dock="Right"
+                        VerticalAlignment="Center" DockPanel.Dock="Right"
                         ValueChanged="VolumeSlider_ValueChanged" ToolTip="Volume" />
                 <TextBlock Text="🔊" VerticalAlignment="Center" Margin="0,0,4,0" DockPanel.Dock="Right" />
             </DockPanel>
+
+            <!-- Editing: acts on the piece under the playhead -->
+            <WrapPanel x:Name="CutPanel" Grid.Row="5" Margin="0,8,0,0">
+                <Button x:Name="SplitButton" Content="✂ Split" Padding="8,3" Margin="0,0,4,4" FontWeight="SemiBold"
+                        Click="SplitButton_Click" ToolTip="Split the piece under the playhead (S)" />
+                <Button x:Name="SetStartButton" Content="Trim start here" Padding="8,3" Margin="0,0,4,4"
+                        Click="SetStartButton_Click" ToolTip="Cut away this piece's frames before the playhead (I)" />
+                <Button x:Name="SetEndButton" Content="Trim end here" Padding="8,3" Margin="0,0,4,4"
+                        Click="SetEndButton_Click" ToolTip="Cut away this piece's frames after the playhead (O)" />
+                <Button x:Name="DeletePieceButton" Content="Delete piece" Padding="8,3" Margin="0,0,4,4"
+                        Click="DeletePieceButton_Click" ToolTip="Remove the piece under the playhead (Delete)" />
+                <Button x:Name="ResetCutButton" Content="Reset piece" Padding="8,3" Margin="0,0,4,4"
+                        Click="ResetCutButton_Click" ToolTip="Remove this piece's trims (keeps its splits)" />
+                <Button x:Name="UndoButton" Content="↶ Undo" Padding="8,3" Margin="0,0,16,4"
+                        Click="UndoButton_Click" ToolTip="Undo the last edit (Ctrl+Z)" />
+                <Button x:Name="PrevKeyframeButton" Content="◀ Keyframe" Padding="8,3" Margin="0,0,4,4"
+                        Click="PrevKeyframeButton_Click" ToolTip="Previous keyframe (Shift+←)" />
+                <Button x:Name="NextKeyframeButton" Content="Keyframe ▶" Padding="8,3" Margin="0,0,16,4"
+                        Click="NextKeyframeButton_Click" ToolTip="Next keyframe (Shift+→)" />
+                <TextBlock Text="Cuts:" VerticalAlignment="Center" Margin="0,0,6,4" />
+                <RadioButton x:Name="SnapRadio" GroupName="CutMode" Content="Snap (lossless)" VerticalAlignment="Center"
+                             Margin="0,0,10,4" Checked="CutModeRadio_Checked"
+                             ToolTip="Cut on keyframes without re-encoding: cut points move to the nearest keyframe (ticks on the slider)" />
+                <RadioButton x:Name="PreciseRadio" GroupName="CutMode" Content="Precise" VerticalAlignment="Center"
+                             Margin="0,0,0,4" Checked="CutModeRadio_Checked"
+                             ToolTip="Cut on the exact frame: only the frames between the cut and the nearest keyframe are re-encoded" />
+            </WrapPanel>
         </Grid>
     </Grid>
 </Window>

@@ -1,7 +1,9 @@
-﻿using Microsoft.Win32;
+using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -10,40 +12,77 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
 using LibVLCSharp.Shared;
 using MediaPlayer = LibVLCSharp.Shared.MediaPlayer;
+using Path = System.IO.Path;
 
 namespace VideoCombinerGUI
 {
+    /// <summary>
+    /// A small sequence editor: the clip list is the sequence, shown end to end on one timeline. VLC plays it piece
+    /// by piece; when paused, the exact frame under the playhead is decoded by FFmpeg and shown instead (VLC's paused
+    /// seeks show the nearest keyframe, and its reported time lags the picture). Edits act on the piece under the
+    /// playhead.
+    /// </summary>
     public partial class MainWindow : Window
     {
         private readonly VideoCombiner _videoCombiner;
+        private readonly FrameGrabber _frameGrabber;
         private static readonly string[] ValidVideoExtensions = { ".mp4", ".avi", ".mkv", ".webm", ".mov" };
-        private readonly ObservableCollection<string> _videoFiles;
+        private readonly ObservableCollection<ClipEntry> _videoFiles = new();
 
-        // Preview
-        private readonly PreviewService _previewService;
+        // Sources (probed once per file) and the sequence built from them
+        private readonly Dictionary<string, SourceInfo> _sources = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _probeErrors = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _probing = new(StringComparer.OrdinalIgnoreCase);
+        private Sequence? _sequence;
+
+        // Playhead and playback
+        private TimeSpan _playhead;
         private LibVLC? _libVlc;
         private MediaPlayer? _player;
         private Media? _media;
-        private CancellationTokenSource? _previewCts;
-        private Task? _previewBuildTask;
-        private IReadOnlyList<ClipSegment> _segments = [];
-        private readonly List<Border> _segmentViews = new();
+        private bool _isPlaying;
+        private int _playingIndex;
+        private int _playGeneration;
+        private bool _resumeAfterDrag;
+
+        // VLC reports its time only every ~0.3 s, so between reports the playhead runs on a stopwatch.
+        private TimeSpan _clockBase;
+        private readonly System.Diagnostics.Stopwatch _clock = new();
+        private readonly System.Windows.Threading.DispatcherTimer _clockTimer =
+            new(System.Windows.Threading.DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(15) };
+
+        // Exact-frame display while paused
+        private bool _grabRunning;
+        private bool _grabPending;
+
+        // UI state
         private bool _isCombining;
-        private bool _isBuildingPreview;
         private bool _isSeekDragging;
         private bool _updatingSeekSlider;
-        private long? _pendingSeekMs;
-        private long _lengthMs;
+        private bool _updatingRadios;
+        private bool _syncingSelection;
+        private bool _restoring;
+        private readonly Stack<(List<(string Path, TimeSpan? Start, TimeSpan? End, CutMode Mode)> Entries, TimeSpan Playhead)> _undo = new();
 
-        private static readonly Brush[] SegmentBrushes =
+        // Timeline visuals
+        private readonly List<Border> _pieceViews = new();
+        private readonly Rectangle _playheadLine = new() { Width = 2, Fill = Brushes.Red, IsHitTestVisible = false };
+
+        private static readonly Brush[] FileBrushes =
         {
-            new SolidColorBrush(Color.FromRgb(0xD6, 0xE4, 0xF0)),
-            new SolidColorBrush(Color.FromRgb(0xE2, 0xEC, 0xD6)),
+            new SolidColorBrush(Color.FromRgb(0xC9, 0xDC, 0xF2)),
+            new SolidColorBrush(Color.FromRgb(0xD3, 0xEA, 0xC8)),
+            new SolidColorBrush(Color.FromRgb(0xF6, 0xDD, 0xB8)),
+            new SolidColorBrush(Color.FromRgb(0xE4, 0xD2, 0xF0)),
+            new SolidColorBrush(Color.FromRgb(0xF4, 0xCC, 0xCC)),
         };
-        private static readonly Brush SegmentBorderBrush = new SolidColorBrush(Color.FromRgb(0xA0, 0xA0, 0xA0));
-        private static readonly Brush CurrentSegmentBorderBrush = new SolidColorBrush(Color.FromRgb(0x1E, 0x78, 0xD2));
+        private static readonly Brush MismatchBrush = new SolidColorBrush(Color.FromRgb(0xF0, 0x80, 0x80));
+        private static readonly Brush PieceBorderBrush = new SolidColorBrush(Color.FromRgb(0x80, 0x80, 0x80));
+        private static readonly Brush CurrentPieceBorderBrush = new SolidColorBrush(Color.FromRgb(0x1E, 0x78, 0xD2));
 
         public MainWindow()
         {
@@ -52,22 +91,38 @@ namespace VideoCombinerGUI
             var ffmpegPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "external", "ffmpeg.exe");
             _videoCombiner = new VideoCombiner(ffmpegPath);
             _videoCombiner.ProcessingProgressChanged += OnProcessingProgressChanged;
+            _frameGrabber = new FrameGrabber(ffmpegPath);
 
-            _videoFiles = new ObservableCollection<string>();
             VideoListBox.ItemsSource = _videoFiles;
-            _videoFiles.CollectionChanged += (s, e) => UpdateButtonStates();
-            _videoFiles.CollectionChanged += (s, e) => InvalidatePreview();
-
-            _previewService = new PreviewService(ffmpegPath);
-            _previewService.ProgressChanged += OnPreviewProgressChanged;
+            _videoFiles.CollectionChanged += VideoFiles_CollectionChanged;
 
             VideoListBox.AllowDrop = true;
             VideoListBox.Drop += VideoListBox_Drop;
             VideoListBox.SelectionChanged += VideoListBox_SelectionChanged;
             CombineButton.Click += CombineButton_Click;
 
+            _clockTimer.Tick += (_, _) => AdvancePlayhead();
             Loaded += MainWindow_Loaded;
             Closed += MainWindow_Closed;
+
+            // Files passed on the command line ("Open with", or scripts) are added like dropped files.
+            AddFiles(Environment.GetCommandLineArgs().Skip(1).Where(File.Exists));
+            UpdateActionButtons();
+        }
+
+        #region List
+
+        private void AddFiles(IEnumerable<string> files)
+        {
+            var added = files.Where(IsValidVideoFile)
+                // Splits deliberately share a file, but adding a file that's already listed is ignored.
+                .Where(file => !_videoFiles.Any(e => string.Equals(e.FilePath, file, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+            if (added.Count == 0) return;
+
+            if (_videoFiles.Count > 0) PushUndo();
+            foreach (var file in added) _videoFiles.Add(new ClipEntry(file));
+            UpdateButtonStates();
         }
 
         private async void CombineButton_Click(object sender, RoutedEventArgs e)
@@ -79,7 +134,15 @@ namespace VideoCombinerGUI
                 return;
             }
 
-            var defaultExtension = OutputFormat.GetDefaultExtension(_videoFiles);
+            Pause();
+            if (_incompatibility != null)
+            {
+                MessageBox.Show(_incompatibility + "\n\nRemove the clip, or convert it to match the others first.",
+                    "Clips don't match", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            var defaultExtension = OutputFormat.GetDefaultExtension(_videoFiles.Select(f => f.FilePath));
             var saveFileDialog = new SaveFileDialog
             {
                 Filter = OutputFormat.BuildSaveDialogFilter(),
@@ -102,12 +165,12 @@ namespace VideoCombinerGUI
             {
                 _isCombining = true;
                 UpdateActionButtons();
-                List<string> videoFiles = _videoFiles.ToList();
 
-                await _videoCombiner.CombineVideosAsync(videoFiles, outputFileName);
+                await _videoCombiner.CombineAsync(_videoFiles.ToList(), outputFileName);
 
                 MessageBox.Show("Videos combined successfully!", "Success", MessageBoxButton.OK,
                     MessageBoxImage.Information);
+                _undo.Clear();
                 _videoFiles.Clear();
             }
             catch (Exception ex)
@@ -123,22 +186,33 @@ namespace VideoCombinerGUI
             }
         }
 
+        private void VideoFiles_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+        {
+            if (e.OldItems != null)
+                foreach (ClipEntry old in e.OldItems) old.PropertyChanged -= Entry_PropertyChanged;
+            if (e.NewItems != null)
+                foreach (ClipEntry added in e.NewItems) added.PropertyChanged += Entry_PropertyChanged;
+
+            UpdateButtonStates();
+            if (_restoring) return;
+            ProbeNewSources();
+            RebuildSequence();
+        }
+
+        private void Entry_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (!_restoring &&
+                e.PropertyName is nameof(ClipEntry.Start) or nameof(ClipEntry.End) or nameof(ClipEntry.Mode))
+                RebuildSequence();
+        }
+
         private void VideoListBox_Drop(object sender, DragEventArgs e)
         {
             // Handle file drops (external files)
             if (e.Data.GetDataPresent(DataFormats.FileDrop))
             {
-                var files = e.Data.GetData(DataFormats.FileDrop) as string[];
-                if (files == null) return;
-
-                foreach (var file in files.Where(IsValidVideoFile))
-                {
-                    if (!_videoFiles.Contains(file))
-                    {
-                        _videoFiles.Add(file);
-                    }
-                }
-                UpdateButtonStates();
+                if (e.Data.GetData(DataFormats.FileDrop) is not string[] files) return;
+                AddFiles(files);
                 e.Handled = true;
             }
         }
@@ -152,12 +226,12 @@ namespace VideoCombinerGUI
             if (sender is ListBox listBox)
             {
                 var item = FindAncestor<ListBoxItem>((DependencyObject)e.OriginalSource);
-                if (item != null && item.Content is string)
+                if (item?.Content is ClipEntry entry)
                 {
-                    listBox.SelectedItem = item.Content;
-                    
+                    listBox.SelectedItem = entry;
+
                     // Start drag operation
-                    var dragData = new DataObject(typeof(string), item.Content as string);
+                    var dragData = new DataObject(typeof(ClipEntry), entry);
                     DragDrop.DoDragDrop(listBox, dragData, DragDropEffects.Move);
                 }
             }
@@ -165,8 +239,8 @@ namespace VideoCombinerGUI
 
         private void VideoListBox_DragOver(object sender, DragEventArgs e)
         {
-            // Allow drop if it's a file drop or if we're dragging a string internally
-            if (e.Data.GetDataPresent(DataFormats.FileDrop) || e.Data.GetDataPresent(typeof(string)))
+            // Allow drop if it's a file drop or if we're dragging an entry internally
+            if (e.Data.GetDataPresent(DataFormats.FileDrop) || e.Data.GetDataPresent(typeof(ClipEntry)))
             {
                 e.Effects = DragDropEffects.Move;
                 e.Handled = true;
@@ -183,35 +257,23 @@ namespace VideoCombinerGUI
             }
 
             // Handle internal reordering
-            if (e.Data.GetDataPresent(typeof(string)) && sender is ListBox listBox)
+            if (e.Data.GetData(typeof(ClipEntry)) is ClipEntry dragged)
             {
-                var draggedContent = e.Data.GetData(typeof(string)) as string;
-                if (draggedContent == null) return;
-
                 var targetItem = FindAncestor<ListBoxItem>((DependencyObject)e.OriginalSource);
-                if (targetItem == null)
+                if (targetItem?.Content is not ClipEntry target || target == dragged)
                 {
-                    // Dropped on empty space, do nothing
+                    // Dropped on empty space or on itself
                     return;
                 }
 
-                var targetContent = targetItem.Content as string;
-                if (targetContent == null || targetContent == draggedContent)
-                {
-                    return;
-                }
-
-                var draggedIndex = _videoFiles.IndexOf(draggedContent);
-                var targetIndex = _videoFiles.IndexOf(targetContent);
+                var draggedIndex = _videoFiles.IndexOf(dragged);
+                var targetIndex = _videoFiles.IndexOf(target);
 
                 if (draggedIndex >= 0 && targetIndex >= 0 && draggedIndex != targetIndex)
                 {
-                    _videoFiles.RemoveAt(draggedIndex);
-                    // Adjust target index if item was removed before it
-                    if (draggedIndex < targetIndex)
-                        targetIndex--;
-                    _videoFiles.Insert(targetIndex, draggedContent);
-                    VideoListBox.SelectedItem = draggedContent;
+                    PushUndo();
+                    _videoFiles.Move(draggedIndex, targetIndex);
+                    SeekToEntry(dragged);
                 }
 
                 e.Handled = true;
@@ -224,53 +286,54 @@ namespace VideoCombinerGUI
             {
                 if (current is T ancestor)
                     return ancestor;
-                current = System.Windows.Media.VisualTreeHelper.GetParent(current);
+                current = VisualTreeHelper.GetParent(current);
             }
             return null;
         }
 
         private void MoveUpButton_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is Button button && button.Tag is string filePath)
+            if (sender is Button { Tag: ClipEntry entry })
             {
-                var index = _videoFiles.IndexOf(filePath);
+                var index = _videoFiles.IndexOf(entry);
                 if (index > 0)
                 {
-                    _videoFiles.RemoveAt(index);
-                    _videoFiles.Insert(index - 1, filePath);
-                    VideoListBox.SelectedItem = filePath;
-                    UpdateButtonStates();
+                    PushUndo();
+                    _videoFiles.Move(index, index - 1);
+                    SeekToEntry(entry);
                 }
             }
         }
 
         private void MoveDownButton_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is Button button && button.Tag is string filePath)
+            if (sender is Button { Tag: ClipEntry entry })
             {
-                var index = _videoFiles.IndexOf(filePath);
+                var index = _videoFiles.IndexOf(entry);
                 if (index >= 0 && index < _videoFiles.Count - 1)
                 {
-                    _videoFiles.RemoveAt(index);
-                    _videoFiles.Insert(index + 1, filePath);
-                    VideoListBox.SelectedItem = filePath;
-                    UpdateButtonStates();
+                    PushUndo();
+                    _videoFiles.Move(index, index + 1);
+                    SeekToEntry(entry);
                 }
             }
         }
 
         private void RemoveButton_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is Button button && button.Tag is string filePath)
+            if (sender is Button { Tag: ClipEntry entry })
             {
-                _videoFiles.Remove(filePath);
-                UpdateButtonStates();
+                Pause();
+                PushUndo();
+                _videoFiles.Remove(entry);
             }
         }
 
         private void VideoListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             UpdateButtonStates();
+            // Clicking a list entry moves the playhead to that piece (unless the selection is just following it).
+            if (!_syncingSelection && VideoListBox.SelectedItem is ClipEntry entry) SeekToEntry(entry);
         }
 
         private void UpdateButtonStates()
@@ -280,23 +343,25 @@ namespace VideoCombinerGUI
             {
                 for (int i = 0; i < VideoListBox.Items.Count; i++)
                 {
-                    var container = VideoListBox.ItemContainerGenerator.ContainerFromIndex(i) as ListBoxItem;
-                    if (container != null)
+                    if (VideoListBox.ItemContainerGenerator.ContainerFromIndex(i) is ListBoxItem container &&
+                        FindDescendant<Grid>(container) is { Children.Count: >= 3 } grid)
                     {
-                        var grid = System.Windows.Media.VisualTreeHelper.GetChild(container, 0) as Grid;
-                        if (grid != null && grid.Children.Count >= 3)
-                        {
-                            var upButton = grid.Children[0] as Button;
-                            var downButton = grid.Children[1] as Button;
-
-                            if (upButton != null)
-                                upButton.IsEnabled = i > 0;
-                            if (downButton != null)
-                                downButton.IsEnabled = i < VideoListBox.Items.Count - 1;
-                        }
+                        if (grid.Children[0] is Button upButton) upButton.IsEnabled = i > 0;
+                        if (grid.Children[1] is Button downButton) downButton.IsEnabled = i < VideoListBox.Items.Count - 1;
                     }
                 }
             }), System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
+        private static T? FindDescendant<T>(DependencyObject parent) where T : DependencyObject
+        {
+            for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+            {
+                var child = VisualTreeHelper.GetChild(parent, i);
+                if (child is T match) return match;
+                if (FindDescendant<T>(child) is { } nested) return nested;
+            }
+            return null;
         }
 
         private static bool IsValidVideoFile(string file)
@@ -319,229 +384,145 @@ namespace VideoCombinerGUI
             ProcessingText.Text = "Processing: 0%";
         }
 
-        #region Preview
+        #endregion
 
-        private void MainWindow_Loaded(object sender, RoutedEventArgs e)
+        #region Sequence
+
+        /// <summary>Reads keyframes and timing of files not seen yet (once per file; shared by its pieces).</summary>
+        private void ProbeNewSources()
         {
+            foreach (var path in _videoFiles.Select(e => e.FilePath).Distinct(StringComparer.OrdinalIgnoreCase).ToList())
+            {
+                if (_sources.ContainsKey(path) || _probing.Contains(path) || _probeErrors.ContainsKey(path)) continue;
+                _ = ProbeAsync(path);
+            }
+        }
+
+        private async Task ProbeAsync(string path)
+        {
+            _probing.Add(path);
             try
             {
-                // Optional with the VideoLAN.LibVLC.* native packages, but calling it here surfaces a missing or
-                // mismatched libvlc as a VLCException at startup instead of on first playback.
-                Core.Initialize();
-                _libVlc = new LibVLC("--no-video-title-show");
+                _sources[path] = await _videoCombiner.Probe.GetSourceInfoAsync(path);
             }
             catch (Exception ex)
             {
-                PreviewStatusText.Text = $"Preview unavailable: {ex.Message}";
-                return;
-            }
-
-            _player = new MediaPlayer(_libVlc) { Volume = (int)VolumeSlider.Value };
-            _player.LengthChanged += (_, args) => OnUi(() => OnLengthChanged(args.Length));
-            _player.TimeChanged += (_, args) => OnUi(() => OnPlayerTimeChanged(args.Time));
-            _player.Playing += (_, _) => OnUi(OnPlaying);
-            _player.Paused += (_, _) => OnUi(() => PlayPauseButton.Content = "▶ Play");
-            _player.Stopped += (_, _) => OnUi(() => PlayPauseButton.Content = "▶ Play");
-            _player.EndReached += (_, _) => OnUi(OnEndReached);
-            _player.EncounteredError += (_, _) => OnUi(() => PreviewStatusText.Text = "Playback error.");
-            PreviewVideoView.MediaPlayer = _player;
-
-            UpdateActionButtons();
-        }
-
-        private void MainWindow_Closed(object? sender, EventArgs e)
-        {
-            _previewCts?.Cancel();
-            ReleaseMedia();
-            PreviewVideoView.MediaPlayer = null;
-            _player?.Dispose();
-            _player = null;
-            _libVlc?.Dispose();
-            _libVlc = null;
-            _previewService.Dispose();
-        }
-
-        /// <summary>
-        /// LibVLC raises events on its own threads, and calling back into LibVLC from them can freeze the app
-        /// (LibVLCSharp best practices), so all handling moves to the UI thread. It must be BeginInvoke, never
-        /// Invoke: <see cref="MediaPlayer.Stop"/> on the UI thread blocks until VLC's threads join, so a VLC thread
-        /// waiting synchronously on the dispatcher would deadlock.
-        /// </summary>
-        private void OnUi(Action action)
-        {
-            Dispatcher.BeginInvoke(() =>
-            {
-                if (_player != null) action();
-            });
-        }
-
-        private async void BuildPreviewButton_Click(object sender, RoutedEventArgs e)
-        {
-            // Builds share one VideoCombiner, so let a cancelled build finish before starting another.
-            if (_previewBuildTask is { IsCompleted: false } previous)
-            {
-                _previewCts?.Cancel();
-                try { await previous; } catch { /* reported by that build */ }
-            }
-
-            _previewBuildTask = BuildPreviewAsync();
-            await _previewBuildTask;
-        }
-
-        private async Task BuildPreviewAsync()
-        {
-            if (_libVlc == null || _player == null || _videoFiles.Count == 0) return;
-
-            var cts = new CancellationTokenSource();
-            _previewCts = cts;
-
-            // Release the old preview so its file can be deleted.
-            ReleaseMedia();
-            ClearTimeline();
-            _isBuildingPreview = true;
-            UpdateActionButtons();
-            PreviewStatusText.Text = "Building preview…";
-
-            try
-            {
-                var (path, segments) = await _previewService.BuildAsync(_videoFiles.ToList(), cts.Token);
-
-                // Until the player reports the file's length, scale the slider by the probed total.
-                var total = segments.Aggregate(TimeSpan.Zero, (sum, seg) => sum + seg.Duration);
-                _lengthMs = (long)total.TotalMilliseconds;
-                SeekSlider.Maximum = Math.Max(1, _lengthMs);
-                UpdateTimeDisplay(0);
-
-                _segments = segments;
-                RenderClipStrip();
-                _media = new Media(_libVlc, new Uri(path));
-                _player.Play(_media);
-
-                PreviewStatusText.Text =
-                    $"Preview: {segments.Count} clip{(segments.Count == 1 ? "" : "s")}, {PreviewTimeline.FormatTime(total)}";
-            }
-            catch (OperationCanceledException)
-            {
-                // The list changed or the window closed; whoever cancelled has updated the status.
-            }
-            catch (Exception ex)
-            {
-                PreviewStatusText.Text = "Preview failed.";
-                MessageBox.Show($"Couldn't build the preview: {ex.Message}", "Preview Error", MessageBoxButton.OK,
-                    MessageBoxImage.Error);
+                _probeErrors[path] = ex.Message;
             }
             finally
             {
-                if (_previewCts == cts) _previewCts = null;
-                cts.Dispose();
-                _isBuildingPreview = false;
+                _probing.Remove(path);
+            }
+            RebuildSequence();
+        }
+
+        /// <summary>Lays the list out as a sequence and redraws the timeline. Keeps the playhead where it was.</summary>
+        private void RebuildSequence()
+        {
+            if (_isPlaying) Pause();
+
+            var broken = _videoFiles.FirstOrDefault(e => _probeErrors.ContainsKey(e.FilePath));
+            var waiting = _videoFiles.Count(e => !_sources.ContainsKey(e.FilePath));
+            if (_videoFiles.Count == 0 || broken != null || waiting > 0)
+            {
+                _sequence = null;
+                RenderTimeline();
+                StillImage.Visibility = Visibility.Collapsed;
+                EmptyText.Visibility = Visibility.Visible;
+                EmptyText.Text = _videoFiles.Count == 0
+                    ? "Drop video files on the list to start."
+                    : broken != null
+                        ? $"Can't read {broken.Name}: {_probeErrors[broken.FilePath]}"
+                        : $"Reading {waiting} clip{(waiting == 1 ? "" : "s")}…";
+                PreviewStatusText.Text = "";
+                CurrentClipText.Text = "";
+                TimeText.Text = "00:00.000 / 00:00";
                 UpdateActionButtons();
+                return;
             }
-        }
 
-        private void OnPreviewProgressChanged(double progress)
-        {
-            Dispatcher.BeginInvoke(() =>
-            {
-                if (_isBuildingPreview && _previewCts is { IsCancellationRequested: false })
-                    PreviewStatusText.Text = $"Building preview… {Math.Min(progress, 100):F0}%";
-            });
-        }
+            _sequence = Sequence.Build(_videoFiles.Select(e => (e, _sources[e.FilePath])));
+            EmptyText.Visibility = Visibility.Collapsed;
+            _lengthUpdating = true;
+            SeekSlider.Maximum = Math.Max(1, _sequence.Length.TotalMilliseconds);
+            _lengthUpdating = false;
+            // Ticks mark keyframes: Slider.Ticks are drawn when TickPlacement isn't None (WPF docs).
+            SeekSlider.Ticks = new DoubleCollection(_sequence.KeyframeTimes().Select(t => t.TotalMilliseconds));
 
-        /// <summary>
-        /// The clip list changed, so the preview no longer matches it: stop any build, then unload and delete
-        /// the preview.
-        /// </summary>
-        private void InvalidatePreview()
-        {
-            var hadPreview = _media != null || _isBuildingPreview;
-            _previewCts?.Cancel();
-            ReleaseMedia();
-            ClearTimeline();
-
-            PreviewStatusText.Text = _videoFiles.Count == 0
-                ? "Add videos, then click Build Preview."
-                : hadPreview
-                    ? "The list changed. Click Build Preview to see the new order."
-                    : "Click Build Preview to see the combined video.";
+            _playhead = _sequence.SnapToFrame(Clamp(_playhead, TimeSpan.Zero, _sequence.Length));
+            _incompatibility = SourceInfo.Incompatibility(_sequence.Pieces.Select(p => p.Source).ToList());
+            RenderTimeline();
+            UpdatePlayheadUi();
+            ShowStill();
             UpdateActionButtons();
+            if (_incompatibility != null) PreviewStatusText.Text = "⚠ Can't combine: " + _incompatibility;
         }
 
-        private void ReleaseMedia()
-        {
-            _pendingSeekMs = null;
-            if (_player != null)
-            {
-                _player.Stop();
-                _player.Media = null;
-            }
-            _media?.Dispose();
-            _media = null;
-            _previewService.Cleanup();
-        }
+        /// <summary>Why the current clips can't be joined losslessly, or null.</summary>
+        private string? _incompatibility;
 
-        private void ClearTimeline()
-        {
-            _segments = [];
-            _lengthMs = 0;
-            RenderClipStrip();
-            SetSeekSlider(0);
-            SeekSlider.Maximum = 1;
-            TimeText.Text = "00:00 / 00:00";
-            CurrentClipText.Text = "";
-            PlayPauseButton.Content = "▶ Play";
-        }
+        private bool _lengthUpdating;
 
-        private void RenderClipStrip()
+        private void RenderTimeline()
         {
             ClipStrip.Children.Clear();
-            _segmentViews.Clear();
+            _pieceViews.Clear();
+            if (_sequence == null) return;
 
-            for (var i = 0; i < _segments.Count; i++)
+            var files = _sequence.Pieces.Select(p => p.Source.FilePath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var reference = _sequence.Pieces[0].Source.FormatSummary;
+            foreach (var piece in _sequence.Pieces)
             {
-                var segment = _segments[i];
+                var mismatch = piece.Source.FormatSummary != reference;
+                var color = FileBrushes[files.FindIndex(f => string.Equals(f, piece.Source.FilePath,
+                    StringComparison.OrdinalIgnoreCase)) % FileBrushes.Length];
+                var range = $"{TimelineLayout.FormatPreciseTime(piece.From)} – {TimelineLayout.FormatPreciseTime(piece.To)}";
                 var view = new Border
                 {
-                    Background = SegmentBrushes[i % SegmentBrushes.Length],
-                    BorderBrush = SegmentBorderBrush,
+                    Background = mismatch ? MismatchBrush : color,
+                    BorderBrush = PieceBorderBrush,
                     BorderThickness = new Thickness(1),
                     Height = ClipStrip.Height,
-                    Cursor = Cursors.Hand,
-                    ToolTip = $"{i + 1}. {segment.Name}\n" +
-                              $"{PreviewTimeline.FormatTime(segment.Start)} – {PreviewTimeline.FormatTime(segment.End)}" +
-                              $" ({segment.DurationText})",
-                    Child = new TextBlock
+                    ToolTip = $"{piece.Entry.Name}\nSource {range} ({TimelineLayout.FormatPreciseTime(piece.Length)})\n" +
+                              piece.Source.FormatSummary +
+                              (piece.Entry.Mode == CutMode.Precise ? "\nPrecise cuts" : "") +
+                              (mismatch ? "\n⚠ Doesn't match the first clip, so it can't be joined losslessly." : ""),
+                    Child = new StackPanel
                     {
-                        Text = $"{i + 1}. {segment.Name}",
-                        TextTrimming = TextTrimming.CharacterEllipsis,
-                        VerticalAlignment = VerticalAlignment.Center,
-                        Margin = new Thickness(4, 0, 4, 0),
+                        Margin = new Thickness(4, 2, 4, 2),
+                        Children =
+                        {
+                            new TextBlock { Text = piece.Entry.Name, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
+                            new TextBlock { Text = range, FontSize = 11, Foreground = Brushes.DimGray, TextTrimming = TextTrimming.CharacterEllipsis },
+                        },
                     },
                 };
-                view.MouseLeftButtonUp += (_, _) => Seek((long)segment.Start.TotalMilliseconds);
                 ClipStrip.Children.Add(view);
-                _segmentViews.Add(view);
+                _pieceViews.Add(view);
             }
 
-            LayoutClipStrip();
+            _playheadLine.Height = ClipStrip.Height;
+            ClipStrip.Children.Add(_playheadLine);
+            LayoutTimeline();
         }
 
         /// <summary>
-        /// Places each clip on the same scale and pixel range the seek slider uses, so a clip's left edge sits
-        /// exactly where the slider thumb is when playback reaches that clip.
+        /// Places pieces and the playhead on the seek slider's own scale and pixel range, so they line up with it.
         /// </summary>
-        private void LayoutClipStrip()
+        private void LayoutTimeline()
         {
-            if (_segmentViews.Count == 0) return;
+            if (_sequence == null) return;
 
             var (trackLeft, trackWidth) = GetSeekTrackRange();
-            var scale = TimeSpan.FromMilliseconds(SeekSlider.Maximum);
-            for (var i = 0; i < _segmentViews.Count; i++)
+            for (var i = 0; i < _pieceViews.Count; i++)
             {
-                var (left, width) = PreviewTimeline.Place(_segments[i], scale, trackLeft, trackWidth);
-                Canvas.SetLeft(_segmentViews[i], left);
-                _segmentViews[i].Width = Math.Max(0, width - 1); // 1px gap between clips
+                var piece = _sequence.Pieces[i];
+                var (left, width) = TimelineLayout.Place(piece.Start, piece.Length, _sequence.Length, trackLeft, trackWidth);
+                Canvas.SetLeft(_pieceViews[i], left);
+                _pieceViews[i].Width = Math.Max(0, width - 2); // a visible gap marks every cut
             }
+
+            Canvas.SetLeft(_playheadLine, TimelineLayout.X(_playhead, _sequence.Length, trackLeft, trackWidth) - 1);
         }
 
         /// <summary>
@@ -561,97 +542,325 @@ namespace VideoCombinerGUI
             return (0, ClipStrip.ActualWidth);
         }
 
-        private void ClipStrip_SizeChanged(object sender, SizeChangedEventArgs e) => LayoutClipStrip();
+        private void ClipStrip_SizeChanged(object sender, SizeChangedEventArgs e) => LayoutTimeline();
 
-        private void OnLengthChanged(long lengthMs)
+        private void ClipStrip_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
-            _lengthMs = lengthMs;
-            SeekSlider.Maximum = Math.Max(1, lengthMs);
-            LayoutClipStrip();
-            UpdateTimeDisplay((long)SeekSlider.Value);
+            if (_sequence == null) return;
+            var (trackLeft, trackWidth) = GetSeekTrackRange();
+            var fraction = Math.Clamp((e.GetPosition(ClipStrip).X - trackLeft) / trackWidth, 0, 1);
+            Seek(_sequence.Length * fraction);
         }
 
-        private void OnPlayerTimeChanged(long timeMs)
+        /// <summary>Updates everything that follows the playhead: slider, red line, time, current piece.</summary>
+        private void UpdatePlayheadUi()
         {
-            if (_isSeekDragging || _pendingSeekMs != null) return;
-            SetSeekSlider(timeMs);
-            UpdateTimeDisplay(timeMs);
-        }
+            if (_sequence == null) return;
 
-        private void OnPlaying()
-        {
-            PlayPauseButton.Content = "⏸ Pause";
-            if (_pendingSeekMs is long pending && _player != null)
+            _updatingSeekSlider = true;
+            SeekSlider.Value = _playhead.TotalMilliseconds;
+            _updatingSeekSlider = false;
+            LayoutTimeline();
+            TimeText.Text = $"{TimelineLayout.FormatPreciseTime(_playhead)} / {TimelineLayout.FormatTime(_sequence.Length)}";
+
+            var index = _sequence.IndexAt(_playhead);
+            for (var i = 0; i < _pieceViews.Count; i++)
             {
-                _pendingSeekMs = null;
-                _player.Time = pending;
+                _pieceViews[i].BorderBrush = i == index ? CurrentPieceBorderBrush : PieceBorderBrush;
+                _pieceViews[i].BorderThickness = new Thickness(i == index ? 3 : 1);
+            }
+            if (index < 0) return;
+
+            var piece = _sequence.Pieces[index];
+            CurrentClipText.Text = $"Piece {index + 1}/{_sequence.Pieces.Count}: {piece.Entry.Name} " +
+                                   $"@ {TimelineLayout.FormatPreciseTime(piece.ToSource(_playhead))}";
+
+            _updatingRadios = true;
+            SnapRadio.IsChecked = !CutPlanner.UsesPrecise(piece.Entry, piece.Source);
+            PreciseRadio.IsChecked = CutPlanner.UsesPrecise(piece.Entry, piece.Source);
+            PreciseRadio.IsEnabled = !_isCombining && piece.Source.PreciseUnavailableReason is null;
+            PreciseRadio.ToolTip = piece.Source.PreciseUnavailableReason ??
+                                   "Cut on the exact frame: only the frames between the cut and the nearest keyframe are re-encoded";
+            _updatingRadios = false;
+
+            if (VideoListBox.SelectedItem != piece.Entry)
+            {
+                _syncingSelection = true;
+                VideoListBox.SelectedItem = piece.Entry;
+                VideoListBox.ScrollIntoView(piece.Entry);
+                _syncingSelection = false;
             }
         }
 
-        private void OnEndReached()
+        private void UpdateActionButtons()
         {
-            PlayPauseButton.Content = "▶ Play";
-            SetSeekSlider(_lengthMs);
-            UpdateTimeDisplay(_lengthMs);
+            var ready = _sequence is { Pieces.Count: > 0 } && !_isCombining;
+            CombineButton.IsEnabled = !_isCombining && _videoFiles.Count > 0;
+            foreach (var control in new Control[]
+                     {
+                         PlayPauseButton, PrevFrameButton, NextFrameButton, SeekSlider, SplitButton, SetStartButton,
+                         SetEndButton, DeletePieceButton, ResetCutButton, PrevKeyframeButton, NextKeyframeButton, SnapRadio,
+                     })
+                control.IsEnabled = ready;
+            if (!ready) PreciseRadio.IsEnabled = false;
+            UndoButton.IsEnabled = !_isCombining && _undo.Count > 0;
+        }
+
+        #endregion
+
+        #region Playback
+
+        private void MainWindow_Loaded(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                // Optional with the VideoLAN.LibVLC.* native packages, but calling it here surfaces a missing or
+                // mismatched libvlc as a VLCException at startup instead of on first playback.
+                Core.Initialize();
+                _libVlc = new LibVLC("--no-video-title-show");
+            }
+            catch (Exception ex)
+            {
+                PreviewStatusText.Text = $"Playback unavailable: {ex.Message}";
+                return;
+            }
+
+            _player = new MediaPlayer(_libVlc) { Volume = (int)VolumeSlider.Value };
+            _player.TimeChanged += (_, args) => OnPlayerEvent(() => OnPlayerTimeChanged(args.Time));
+            _player.Playing += (_, _) => OnPlayerEvent(OnPlaying);
+            _player.EndReached += (_, _) => OnPlayerEvent(OnPieceEnded);
+            _player.EncounteredError += (_, _) => OnPlayerEvent(() =>
+            {
+                Pause();
+                PreviewStatusText.Text = "Playback error.";
+            });
+            PreviewVideoView.MediaPlayer = _player;
+            UpdateActionButtons();
+        }
+
+        private void MainWindow_Closed(object? sender, EventArgs e)
+        {
+            _isPlaying = false;
+            _clockTimer.Stop();
+            PreviewVideoView.MediaPlayer = null;
+            _player?.Stop();
+            _player?.Dispose();
+            _player = null;
+            _media?.Dispose();
+            _libVlc?.Dispose();
+            _libVlc = null;
+        }
+
+        /// <summary>
+        /// LibVLC raises events on its own threads, and calling back into LibVLC from them can freeze the app
+        /// (LibVLCSharp best practices), so handling moves to the UI thread with BeginInvoke (never Invoke:
+        /// <see cref="MediaPlayer.Stop"/> on the UI thread waits for VLC's threads). Events from a piece that's no
+        /// longer playing (an older generation) are ignored.
+        /// </summary>
+        private void OnPlayerEvent(Action action)
+        {
+            var generation = Volatile.Read(ref _playGeneration);
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_player != null && generation == _playGeneration) action();
+            });
         }
 
         private void PlayPauseButton_Click(object sender, RoutedEventArgs e)
         {
-            if (_player == null || _media == null) return;
+            if (_isPlaying) Pause();
+            else Play();
+        }
 
-            if (_player.IsPlaying)
+        private void Play()
+        {
+            if (_sequence is not { Pieces.Count: > 0 } sequence || _player == null) return;
+
+            // At the end, play from the start again.
+            if (_playhead >= sequence.SnapToFrame(sequence.Length)) _playhead = TimeSpan.Zero;
+            var index = sequence.IndexAt(_playhead);
+            PlayPiece(index, sequence.Pieces[index].ToSource(_playhead));
+        }
+
+        /// <summary>
+        /// Plays one piece's source from <paramref name="from"/> to the piece's end, using VLC's per-media
+        /// <c>:start-time</c>/<c>:stop-time</c> options ("The stream will start/stop at this position (in seconds)").
+        /// When it ends, the next piece starts.
+        /// </summary>
+        private void PlayPiece(int index, TimeSpan from)
+        {
+            if (_sequence == null || _libVlc == null || _player == null) return;
+            var piece = _sequence.Pieces[index];
+
+            _playGeneration++;
+            _isPlaying = true;
+            _playingIndex = index;
+            _clock.Reset(); // runs once VLC reports its first time for this piece
+            var media = new Media(_libVlc, new Uri(piece.Source.FilePath));
+            media.AddOption(":start-time=" + ConcatList.Seconds(from));
+            // Only a backstop: VLC overshoots stop-time by ~0.2 s (tested), so AdvancePlayhead switches pieces.
+            media.AddOption(":stop-time=" + ConcatList.Seconds(piece.To));
+            var old = _media;
+            _media = media;
+            _player.Play(media);
+            old?.Dispose(); // safe once the player has the new media (LibVLCSharp docs)
+            PlayPauseButton.Content = "⏸ Pause";
+            _clockTimer.Start();
+        }
+
+        private void OnPlaying()
+        {
+            // VLC is rendering: drop the still frame that covered the video.
+            StillImage.Visibility = Visibility.Collapsed;
+        }
+
+        private void OnPlayerTimeChanged(long fileMs)
+        {
+            if (!_isPlaying || _sequence == null) return;
+            _clockBase = TimeSpan.FromMilliseconds(fileMs);
+            _clock.Restart();
+        }
+
+        /// <summary>Moves the playhead while playing, and goes to the next piece when this one's end is reached.</summary>
+        private void AdvancePlayhead()
+        {
+            if (!_isPlaying || _sequence == null || _isSeekDragging || !_clock.IsRunning) return;
+            var piece = _sequence.Pieces[_playingIndex];
+            var source = _clockBase + _clock.Elapsed;
+            if (source >= piece.To)
             {
-                _player.Pause();
+                OnPieceEnded();
+                return;
             }
-            else if (_player.State is VLCState.Ended or VLCState.Stopped or VLCState.Error)
+            // Never step back: a report can arrive slightly behind the stopwatch.
+            _playhead = Clamp(piece.ToSequence(source), _playhead < piece.Start ? piece.Start : _playhead, piece.End);
+            UpdatePlayheadUi();
+        }
+
+        private void OnPieceEnded()
+        {
+            if (!_isPlaying || _sequence == null) return;
+            var next = _playingIndex + 1;
+            if (next < _sequence.Pieces.Count)
             {
-                // A finished player has to be restarted rather than resumed.
-                _player.Stop();
-                _player.Play();
+                _playhead = _sequence.Pieces[next].Start;
+                PlayPiece(next, _sequence.Pieces[next].From);
+                UpdatePlayheadUi();
             }
             else
             {
-                _player.Play();
+                _playhead = _sequence.Length;
+                Pause();
             }
         }
 
-        private void Seek(long timeMs)
+        /// <summary>Stops playback and shows the exact frame under the playhead.</summary>
+        private void Pause()
         {
-            if (_player == null || _media == null) return;
-            timeMs = Math.Clamp(timeMs, 0, Math.Max(0, _lengthMs - 1));
+            if (!_isPlaying) return;
+            _isPlaying = false;
+            _clockTimer.Stop();
+            _playGeneration++;
+            _player?.SetPause(true);
+            PlayPauseButton.Content = "▶ Play";
+            if (_sequence == null) return;
+            _playhead = _sequence.SnapToFrame(_playhead);
+            UpdatePlayheadUi();
+            ShowStill();
+        }
 
-            SetSeekSlider(timeMs);
-            UpdateTimeDisplay(timeMs);
-
-            if (_player.State is VLCState.Ended or VLCState.Stopped or VLCState.Error or VLCState.NothingSpecial)
+        private void Seek(TimeSpan time)
+        {
+            if (_sequence == null) return;
+            time = Clamp(time, TimeSpan.Zero, _sequence.Length);
+            if (_isPlaying)
             {
-                // Seeking only works on loaded media: restart playback and seek once it's playing.
-                _pendingSeekMs = timeMs;
-                _player.Stop();
-                _player.Play();
+                _playhead = time;
+                var index = _sequence.IndexAt(time);
+                PlayPiece(index, _sequence.Pieces[index].ToSource(time));
+                UpdatePlayheadUi();
+                return;
             }
-            else
+
+            _playhead = _sequence.SnapToFrame(time);
+            UpdatePlayheadUi();
+            ShowStill();
+        }
+
+        private void SeekToEntry(ClipEntry entry)
+        {
+            if (_sequence?.Pieces.FirstOrDefault(p => p.Entry == entry) is { } piece)
             {
-                _player.Time = timeMs;
+                Pause();
+                Seek(piece.Start);
+            }
+        }
+
+        /// <summary>
+        /// Shows the frame under the playhead, decoded by FFmpeg. Requests made while one is decoding are merged, so
+        /// scrubbing shows the latest position without queueing every frame.
+        /// </summary>
+        private async void ShowStill()
+        {
+            if (_isPlaying) return;
+            if (_grabRunning)
+            {
+                _grabPending = true;
+                return;
+            }
+
+            _grabRunning = true;
+            try
+            {
+                do
+                {
+                    _grabPending = false;
+                    if (_sequence is not { Pieces.Count: > 0 } sequence) break;
+                    var frame = sequence.SnapToFrame(_playhead);
+                    var piece = sequence.Pieces[sequence.IndexAt(frame)];
+                    var bytes = await _frameGrabber.GrabAsync(piece.Source, piece.ToSource(frame), 720);
+                    if (_isPlaying) break;
+                    if (_grabPending) continue; // the playhead moved meanwhile: show the newer frame instead
+
+                    var image = new BitmapImage();
+                    image.BeginInit();
+                    image.CacheOption = BitmapCacheOption.OnLoad;
+                    image.StreamSource = new MemoryStream(bytes);
+                    image.EndInit();
+                    image.Freeze();
+                    StillImage.Source = image;
+                    StillImage.Visibility = Visibility.Visible;
+                } while (_grabPending);
+            }
+            catch (Exception ex)
+            {
+                PreviewStatusText.Text = $"Can't show this frame: {ex.Message}";
+            }
+            finally
+            {
+                _grabRunning = false;
             }
         }
 
         private void SeekSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
-            if (_updatingSeekSlider) return;
-
-            if (_isSeekDragging)
-                UpdateTimeDisplay((long)e.NewValue); // seek when the drag ends
-            else
-                Seek((long)e.NewValue); // a click on the track
+            if (_updatingSeekSlider || _lengthUpdating) return;
+            Seek(TimeSpan.FromMilliseconds(e.NewValue));
         }
 
-        private void SeekSlider_DragStarted(object sender, DragStartedEventArgs e) => _isSeekDragging = true;
+        private void SeekSlider_DragStarted(object sender, DragStartedEventArgs e)
+        {
+            // Scrub on still frames; resume afterwards if it was playing.
+            _resumeAfterDrag = _isPlaying;
+            Pause();
+            _isSeekDragging = true;
+        }
 
         private void SeekSlider_DragCompleted(object sender, DragCompletedEventArgs e)
         {
             _isSeekDragging = false;
-            Seek((long)SeekSlider.Value);
+            Seek(TimeSpan.FromMilliseconds(SeekSlider.Value));
+            if (_resumeAfterDrag) Play();
         }
 
         private void VolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -659,36 +868,228 @@ namespace VideoCombinerGUI
             if (_player != null) _player.Volume = (int)e.NewValue;
         }
 
-        private void SetSeekSlider(long timeMs)
+        private void PrevFrameButton_Click(object sender, RoutedEventArgs e) => StepFrame(forward: false);
+
+        private void NextFrameButton_Click(object sender, RoutedEventArgs e) => StepFrame(forward: true);
+
+        private void StepFrame(bool forward)
         {
-            _updatingSeekSlider = true;
-            SeekSlider.Value = timeMs;
-            _updatingSeekSlider = false;
+            if (_sequence == null) return;
+            Pause();
+            Seek(forward ? _sequence.NextFrame(_playhead) : _sequence.PreviousFrame(_playhead));
         }
 
-        private void UpdateTimeDisplay(long timeMs)
-        {
-            var time = TimeSpan.FromMilliseconds(timeMs);
-            TimeText.Text = $"{PreviewTimeline.FormatTime(time)} / " +
-                            $"{PreviewTimeline.FormatTime(TimeSpan.FromMilliseconds(_lengthMs))}";
+        private void PrevKeyframeButton_Click(object sender, RoutedEventArgs e) => StepKeyframe(forward: false);
 
-            var index = PreviewTimeline.IndexAt(_segments, time);
-            CurrentClipText.Text = index >= 0 ? $"Clip {index + 1}/{_segments.Count}: {_segments[index].Name}" : "";
-            for (var i = 0; i < _segmentViews.Count; i++)
+        private void NextKeyframeButton_Click(object sender, RoutedEventArgs e) => StepKeyframe(forward: true);
+
+        private void StepKeyframe(bool forward)
+        {
+            if (_sequence == null) return;
+            Pause();
+            if ((forward ? _sequence.NextKeyframe(_playhead) : _sequence.PreviousKeyframe(_playhead)) is { } k) Seek(k);
+        }
+
+        #endregion
+
+        #region Editing
+
+        /// <summary>The piece under the playhead and the source frame shown. Pauses playback first.</summary>
+        private bool TryGetCurrent(out SequencePiece piece, out TimeSpan sourceFrame)
+        {
+            piece = null!;
+            sourceFrame = default;
+            if (_sequence is not { Pieces.Count: > 0 } sequence) return false;
+            Pause();
+            var frame = sequence.SnapToFrame(_playhead);
+            piece = sequence.Pieces[sequence.IndexAt(frame)];
+            sourceFrame = piece.ToSource(frame);
+            return true;
+        }
+
+        private static string Fmt(TimeSpan time) => TimelineLayout.FormatPreciseTime(time);
+
+        private void SplitButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (!TryGetCurrent(out var piece, out var frame)) return;
+            var entry = piece.Entry;
+
+            // Both halves meet at the split: the exact frame (Precise) or a keyframe (Snap).
+            var at = CutPlanner.ResolveStart(piece.Source, entry.Mode, frame);
+            if (at <= piece.From || at >= piece.To)
             {
-                _segmentViews[i].BorderBrush = i == index ? CurrentSegmentBorderBrush : SegmentBorderBrush;
-                _segmentViews[i].BorderThickness = new Thickness(i == index ? 2 : 1);
+                PreviewStatusText.Text = CutPlanner.UsesPrecise(entry, piece.Source)
+                    ? "Can't split on a piece's first frame."
+                    : "No keyframe between this piece's start and the playhead to split at losslessly. " +
+                      "Move to or past the next tick, or switch this piece to Precise.";
+                return;
             }
+
+            PushUndo();
+            var index = _videoFiles.IndexOf(entry);
+            _playhead = piece.ToSequence(at); // the new piece starts here
+            _videoFiles[index] = entry.CloneWith(entry.Start, at);
+            _videoFiles.Insert(index + 1, entry.CloneWith(at, entry.End));
+            PreviewStatusText.Text = at < frame
+                ? $"Split {entry.Name} at {Fmt(at)}: the keyframe before the playhead ({Fmt(frame)}), so nothing is re-encoded."
+                : $"Split {entry.Name} at {Fmt(at)}.";
         }
 
-        private void UpdateActionButtons()
+        private void SetStartButton_Click(object sender, RoutedEventArgs e)
         {
-            CombineButton.IsEnabled = !_isCombining && !_isBuildingPreview;
-            BuildPreviewButton.IsEnabled = !_isCombining && !_isBuildingPreview && _libVlc != null &&
-                                           _videoFiles.Count > 0;
-            PlayPauseButton.IsEnabled = _media != null;
-            SeekSlider.IsEnabled = _media != null;
+            if (!TryGetCurrent(out var piece, out var frame)) return;
+            var entry = piece.Entry;
+
+            var start = CutPlanner.ResolveStart(piece.Source, entry.Mode, frame);
+            if (start >= piece.To)
+            {
+                PreviewStatusText.Text = "The start must be before the piece's end.";
+                return;
+            }
+            if (start == piece.From)
+            {
+                PreviewStatusText.Text = CutPlanner.UsesPrecise(entry, piece.Source)
+                    ? "This piece already starts here."
+                    : "No keyframe between this piece's start and the playhead. Move to or past the next tick, or switch to Precise.";
+                return;
+            }
+
+            PushUndo();
+            _playhead = piece.Start; // show the piece's new first frame
+            entry.Start = start <= piece.Source.StartTime ? null : start;
+            PreviewStatusText.Text = start < frame
+                ? $"{entry.Name} now starts at {Fmt(start)}: the keyframe before the playhead ({Fmt(frame)}), so nothing is re-encoded."
+                : $"{entry.Name} now starts at {Fmt(start)}.";
         }
+
+        private void SetEndButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (!TryGetCurrent(out var piece, out var frame)) return;
+            var entry = piece.Entry;
+
+            // The frame under the playhead is the last one kept.
+            var end = CutPlanner.ResolveEnd(piece.Source, entry.Mode, frame);
+            var newTo = end ?? piece.Source.End;
+            if (newTo <= piece.From)
+            {
+                PreviewStatusText.Text = "The end must be after the piece's start.";
+                return;
+            }
+            if (newTo >= piece.To)
+            {
+                PreviewStatusText.Text = CutPlanner.UsesPrecise(entry, piece.Source)
+                    ? "This piece already ends here."
+                    : "The next keyframe is at or past this piece's end, so a lossless end here keeps the whole piece. Switch to Precise to cut on this frame.";
+                return;
+            }
+
+            PushUndo();
+            _playhead = piece.Start + (newTo - piece.From) - TimeSpan.FromTicks(1); // show the new last frame
+            entry.End = end;
+            var exact = CutPlanner.FrameAfter(piece.Source, frame);
+            PreviewStatusText.Text = newTo > exact
+                ? $"{entry.Name} now ends at {Fmt(newTo)}: the next keyframe after the playhead ({Fmt(frame)}), so nothing is re-encoded."
+                : $"{entry.Name} now ends after {Fmt(frame)}.";
+        }
+
+        private void DeletePieceButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (!TryGetCurrent(out var piece, out _)) return;
+            PushUndo();
+            _playhead = piece.Start; // the next piece moves up to here
+            _videoFiles.Remove(piece.Entry);
+            PreviewStatusText.Text = $"Deleted a {Fmt(piece.Length)} piece of {piece.Entry.Name}.";
+        }
+
+        private void ResetCutButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (!TryGetCurrent(out var piece, out var frame)) return;
+            if (!piece.Entry.IsTrimmed) return;
+            PushUndo();
+            _playhead = piece.Start + (frame - piece.Source.StartTime); // stay on the same source frame
+            _restoring = true;
+            piece.Entry.Start = null;
+            _restoring = false;
+            piece.Entry.End = null;
+            PreviewStatusText.Text = $"{piece.Entry.Name}: trims removed from this piece.";
+        }
+
+        private void CutModeRadio_Checked(object sender, RoutedEventArgs e)
+        {
+            if (_updatingRadios || !TryGetCurrent(out var piece, out _)) return;
+            var entry = piece.Entry;
+            var source = piece.Source;
+
+            var mode = PreciseRadio.IsChecked == true ? CutMode.Precise : CutMode.Snap;
+            if (entry.Mode == mode) return;
+            PushUndo();
+            _restoring = true; // one rebuild at the end
+            entry.Mode = mode;
+            if (mode == CutMode.Snap)
+            {
+                // Make existing cut points lossless: the start moves back, the end forward.
+                if (entry.Start is { } start)
+                {
+                    var snapped = CutPlanner.SnapStart(source, start);
+                    entry.Start = snapped > source.StartTime ? snapped : null;
+                }
+                if (entry.End is { } end) entry.End = CutPlanner.SnapEnd(source, end);
+            }
+            _restoring = false;
+            _playhead = piece.Start;
+            RebuildSequence();
+            PreviewStatusText.Text = mode == CutMode.Snap
+                ? $"{entry.Name}: Snap. Cut points are on keyframes; nothing will be re-encoded."
+                : $"{entry.Name}: Precise. New cut points go on the exact frame; only nearby frames are re-encoded.";
+        }
+
+        private void PushUndo()
+        {
+            _undo.Push((_videoFiles.Select(e => (e.FilePath, e.Start, e.End, e.Mode)).ToList(), _playhead));
+            UpdateActionButtons();
+        }
+
+        private void UndoButton_Click(object sender, RoutedEventArgs e) => Undo();
+
+        private void Undo()
+        {
+            if (_undo.Count == 0) return;
+            Pause();
+            var (entries, playhead) = _undo.Pop();
+            _restoring = true;
+            _videoFiles.Clear();
+            foreach (var (path, start, end, mode) in entries)
+                _videoFiles.Add(new ClipEntry(path) { Start = start, End = end, Mode = mode });
+            _restoring = false;
+            _playhead = playhead;
+            ProbeNewSources();
+            RebuildSequence();
+            PreviewStatusText.Text = "Undone.";
+        }
+
+        private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            var shift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
+            var ctrl = Keyboard.Modifiers.HasFlag(ModifierKeys.Control);
+            switch (e.Key)
+            {
+                case Key.Space: PlayPauseButton_Click(this, e); break;
+                case Key.Left when shift: StepKeyframe(forward: false); break;
+                case Key.Right when shift: StepKeyframe(forward: true); break;
+                case Key.Left: StepFrame(forward: false); break;
+                case Key.Right: StepFrame(forward: true); break;
+                case Key.S when !ctrl: SplitButton_Click(this, e); break;
+                case Key.I: SetStartButton_Click(this, e); break;
+                case Key.O: SetEndButton_Click(this, e); break;
+                case Key.Delete: DeletePieceButton_Click(this, e); break;
+                case Key.Z when ctrl: Undo(); break;
+                default: return;
+            }
+            e.Handled = true;
+        }
+
+        private static TimeSpan Clamp(TimeSpan value, TimeSpan min, TimeSpan max) =>
+            value < min ? min : value > max ? max : value;
 
         #endregion
     }

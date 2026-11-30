@@ -13,9 +13,17 @@ VideoCombiner is a Windows desktop app (C#, WPF, .NET 8) that joins multiple vid
 - MOV output keeps all video and audio tracks, the timecode, and the first clip's metadata (creation time, camera
   make/model, location), so combining iPhone or camera `.MOV` clips into `.mov` keeps that data
 - Shows progress while combining
-- Previews the combined video before you save it. **Build Preview** runs the same lossless join into a temporary
-  file and plays it in the app. You get play/pause, seeking, volume, and a clip strip showing where each clip
-  starts; click a clip to jump to it. Because the preview is the real join, a broken concat shows up there first.
+- Shows the whole sequence on one timeline: a block per clip, the playhead, and keyframe ticks. Play it straight
+  through, cuts included; when paused you see the exact frame under the playhead
+- Warns when a clip can't be joined with the others (different codec, resolution, pixel format or audio codec) and
+  refuses to combine them, instead of writing a broken file
+- Cuts clips: trim a clip's start and end, or split it into pieces and remove the parts you don't want. Two modes,
+  chosen per clip:
+  - **Snap (lossless, default):** cut points sit on keyframes (ticks on the seek bar), so nothing is re-encoded.
+    The start moves back and the end moves forward to the nearest keyframe, so you may keep up to one keyframe
+    interval (often 1–2 s) more than you marked, never less.
+  - **Precise (H.264 only):** cuts on the exact frame. Only the frames between a cut and the nearest keyframe are
+    re-encoded (high-quality x264); everything else is copied untouched.
 
 ## Limitations
 
@@ -24,12 +32,17 @@ VideoCombiner is a Windows desktop app (C#, WPF, .NET 8) that joins multiple vid
   containers or codecs (for example, a `.webm` with a `.mov`) will usually fail or produce a broken file.
 - **Only MOV output keeps extra tracks and metadata.** Other containers keep one video and one audio track, and drop
   the timecode and camera metadata.
+- **Playback is a preview.** It plays the source files piece by piece, so there can be a short hitch between pieces that
+  isn't in the combined file.
 - **Metadata comes from the first clip.** Per-clip metadata (for example each clip's own location) isn't merged.
 - **Windows only**, because it uses WPF.
-- **The preview takes temporary disk space**, about the size of the combined video, in
-  `%TEMP%\VideoCombiner\session-<process id>`. It's deleted when the list changes, when you rebuild the preview, and
-  when you close the app. If the app is killed (or stopped from the debugger), the next launch deletes the leftover
-  folder.
+- **Precise cuts work for H.264 (8-bit 4:2:0) only.** For HEVC (including iPhone footage) only Snap is available: a
+  re-encoded HEVC piece carries different parameter sets than the copied rest of the clip, and a stream-copied
+  MP4/MOV can't switch between them (it produces decode errors).
+- **Open-GOP video** (for example x265's default) has keyframes whose first frames depend on the previous group of
+  frames. Snap skips those keyframes and uses the nearest one that can start cleanly, which may be further back.
+- **Cut ends with B-frames.** Audio stops where the video's last kept frame is decoded, so the very end of a cut piece
+  can lose a few tens of milliseconds of audio.
 
 ## Prerequisites
 
@@ -64,8 +77,11 @@ In VS Code (with the C# Dev Kit extension), press **F5** to build and debug the 
 1. Launch the application.
 2. Drag and drop video files onto the list.
 3. Arrange them in the order you want: use ↑/↓ or drag an item onto another to move it, and ✕ to remove it.
-4. Optionally, click **Build Preview** to watch the combined result. Changing the list discards the preview; build it
-   again to see the new order.
+4. Optionally, edit. Edits act on the piece under the playhead (the one outlined on the timeline):
+   - Move with the timeline, the slider, the frame buttons (← →) or **Keyframe** (Shift+← →). Space plays and pauses.
+   - **Split** (S) cuts the piece in two; **Delete piece** (Delete) removes the one under the playhead.
+   - **Trim start here** (I) and **Trim end here** (O) cut away what's before or after the playhead.
+   - **Snap** / **Precise** sets how the piece is cut. **Reset piece** removes its trims, **Undo** (Ctrl+Z) steps back.
 5. Click **Combine Videos**.
 6. Choose a location, file name and format for the output. The default is `combined_video` with your clips' shared
    extension (for example `combined_video.mov` for a batch of `.MOV` files), or `.mp4` if they differ.
@@ -79,10 +95,10 @@ Tests live in `tests/VideoCombinerGUI.Tests` and use xUnit v3.
 dotnet test VideoCombinerGUI.sln
 ```
 
-The suite includes integration tests that generate short clips with the bundled FFmpeg and combine, cancel and
-preview them. They are tagged `Category=Integration` and skip themselves if `external/ffmpeg.exe` is missing. The
-LibVLC player UI has no automated tests. To run only the fast unit
-tests:
+The suite includes integration tests that generate short clips with the bundled FFmpeg and combine, cancel and cut
+them. Cut tests use H.264, closed- and open-GOP HEVC, MKV and camera-style MOV sources and check exact frame
+counts and a clean decode. They are tagged `Category=Integration` and skip themselves if `external/ffmpeg.exe` is
+missing. The LibVLC player UI has no automated tests. To run only the fast unit tests:
 
 ```
 dotnet test VideoCombinerGUI.sln --filter "Category!=Integration"
@@ -92,10 +108,15 @@ dotnet test VideoCombinerGUI.sln --filter "Category!=Integration"
 
 | Path                      | Purpose                                                     |
 |---------------------------|-------------------------------------------------------------|
-| `MainWindow.xaml(.cs)`    | UI: drag-and-drop list, progress bar, combine button, player |
-| `VideoCombiner.cs`        | Core logic: probes durations, runs FFmpeg, reports progress |
-| `PreviewService.cs`       | Builds the temporary preview file and deletes it            |
-| `PreviewTimeline.cs`      | Maps clips onto the combined timeline (clip strip, labels)  |
+| `MainWindow.xaml(.cs)`    | UI: clip list, player, timeline and editing                 |
+| `VideoCombiner.cs`        | Core logic: plans cuts, runs FFmpeg, reports progress       |
+| `ClipEntry.cs`            | A list entry: source file, cut points and cut mode          |
+| `CutPlanner.cs`           | Turns cut points into stream-copied and re-encoded pieces   |
+| `ConcatList.cs`           | Writes the concat demuxer's file list (in/out points)       |
+| `MediaProbe.cs`, `SourceInfo.cs` | Reads durations, keyframes and stream info with ffprobe |
+| `Sequence.cs`             | The clips end to end: timeline/source mapping, frame steps  |
+| `TimelineLayout.cs`       | Timeline placement and time formatting                      |
+| `FrameGrabber.cs`         | Decodes the exact frame shown while paused                  |
 | `OutputFormat.cs`         | Output container choices and the default format for a batch |
 | `FFmpegProgressParser.cs` | Parses FFmpeg `time=` output into a progress percentage     |
 | `external/ffmpeg.exe`     | Bundled FFmpeg binary                                       |
@@ -107,11 +128,11 @@ dotnet test VideoCombinerGUI.sln --filter "Category!=Integration"
 ## Dependencies
 
 - [FFmpeg](https://ffmpeg.org/) for video processing (bundled)
-- [FFprobe](https://ffmpeg.org/ffprobe.html) for reading clip durations (bundled). The concat demuxer starts each clip
-  where the previous one's duration ends, and ffprobe reads that same duration, so the preview's clip strip and the
-  progress bar match the combined video exactly
+- [FFprobe](https://ffmpeg.org/ffprobe.html) for reading clip durations and keyframes (bundled). The concat demuxer
+  starts each clip where the previous one's duration ends, and ffprobe reads that same duration, so the timeline
+  and the progress bar match the combined video exactly
 - [LibVLCSharp](https://github.com/videolan/libvlcsharp) (NuGet `LibVLCSharp.WPF`) and libvlc (NuGet
-  `VideoLAN.LibVLC.Windows`) for the preview player. Both are LGPL-2.1-or-later.
+  `VideoLAN.LibVLC.Windows`) for playback. Both are LGPL-2.1-or-later.
 
 ## Contributing
 

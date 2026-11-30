@@ -263,7 +263,7 @@ public class VideoCombinerTests
     [InlineData("3600.500000 s", 3600.5)]
     public void ParseProbeDuration_ReadsSeconds(string output, double expectedSeconds)
     {
-        Assert.Equal(expectedSeconds, VideoCombiner.ParseProbeDuration(output).TotalSeconds, 6);
+        Assert.Equal(expectedSeconds, MediaProbe.ParseProbeDuration(output).TotalSeconds, 6);
     }
 
     [Theory]
@@ -274,7 +274,7 @@ public class VideoCombinerTests
     [InlineData("-1.000000 s")]
     public void ParseProbeDuration_UnknownOrInvalid_ReturnsZero(string output)
     {
-        Assert.Equal(TimeSpan.Zero, VideoCombiner.ParseProbeDuration(output));
+        Assert.Equal(TimeSpan.Zero, MediaProbe.ParseProbeDuration(output));
     }
 
     internal static string? FindFfmpeg()
@@ -294,7 +294,7 @@ public class VideoCombinerTests
             $"-y -loglevel error -f lavfi -i testsrc=duration=1:size=160x120:rate=10 {extraArgs} -pix_fmt yuv420p \"{path}\"");
     }
 
-    private static async Task<string> RunFfmpegAsync(string ffmpeg, string arguments, bool expectSuccess = true)
+    internal static async Task<string> RunFfmpegAsync(string ffmpeg, string arguments, bool expectSuccess = true)
     {
         var psi = new ProcessStartInfo(ffmpeg, arguments)
         {
