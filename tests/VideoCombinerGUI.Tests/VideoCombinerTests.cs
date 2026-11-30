@@ -277,6 +277,17 @@ public class VideoCombinerTests
         Assert.Equal(TimeSpan.Zero, MediaProbe.ParseProbeDuration(output));
     }
 
+    [Theory]
+    [InlineData("out_time=00:00:05.000000", 50.0)]
+    [InlineData("out_time=00:00:30.000000", 100.0)] // never above 100
+    [InlineData("out_time=2562047788:00:54.659141", null)] // FFmpeg's meaningless first value
+    [InlineData("out_time=N/A", null)]
+    [InlineData("frame=12", null)]
+    public void ParseProgress_IgnoresLinesWithoutAUsableTime(string line, double? expected)
+    {
+        Assert.Equal(expected, VideoCombiner.ParseProgress(line, 10));
+    }
+
     internal static string? FindFfmpeg()
     {
         // Walk up from the test output folder to the repo root, which holds external/ffmpeg.exe.

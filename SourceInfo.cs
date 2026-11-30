@@ -9,9 +9,12 @@ public readonly record struct VideoFrame(TimeSpan Pts, TimeSpan? Dts);
 /// A keyframe (ffprobe packet flag <c>K</c> = <c>AV_PKT_FLAG_KEY</c>, per fftools/ffprobe.c).
 /// <see cref="IsClean"/> means no packet after it in decode order (before the next keyframe) is displayed before it,
 /// so the GOP doesn't reference earlier pictures and a concat piece can start here losslessly. Open-GOP encodes
-/// (x265's default) have unclean keyframes: joining at one gives "Could not find ref" errors.
+/// (x265's default, iPhone HEVC) have unclean keyframes: their leading pictures need the previous GOP.
 /// </summary>
-public readonly record struct Keyframe(TimeSpan Pts, TimeSpan? Dts, bool IsClean);
+/// <param name="LeadingStart">Display time of the earliest leading picture, when there are any.</param>
+/// <param name="TrailingDts">Decoding time of the first packet after the leading pictures.</param>
+public readonly record struct Keyframe(TimeSpan Pts, TimeSpan? Dts, bool IsClean, TimeSpan? LeadingStart = null,
+    TimeSpan? TrailingDts = null);
 
 /// <summary>
 /// What cutting needs to know about a source's first video stream. All times are on the file's own timeline,
@@ -36,6 +39,19 @@ public sealed class SourceInfo
 
     /// <summary>First audio stream's codec, or null when the file has no audio.</summary>
     public string? AudioCodec { get; init; }
+    public int AudioTrackCount { get; init; }
+
+    /// <summary>Display rotation in degrees (counter-clockwise), from the container.</summary>
+    public int Rotation { get; init; }
+    public bool HasDolbyVision { get; init; }
+
+    public bool IsIsoBmff => PreciseExport.IsIsoBmff(FilePath);
+
+    /// <summary>
+    /// Whether a lossless piece can start at this keyframe. Open-GOP HEVC keyframes work too, by dropping their leading
+    /// pictures and marking the splice (<see cref="HevcSplice"/>), in MP4/MOV files.
+    /// </summary>
+    public bool CanStartAt(Keyframe keyframe) => keyframe.IsClean || (VideoCodec == "hevc" && IsIsoBmff);
 
     /// <summary>
     /// What clips must share to be joined without re-encoding: "All files must have the same streams (same codecs,
@@ -43,7 +59,8 @@ public sealed class SourceInfo
     /// </summary>
     public string FormatSummary =>
         $"{VideoCodec.ToUpperInvariant()} {Width}x{Height} {PixelFormat}, " +
-        (AudioCodec is null ? "no audio" : $"{AudioCodec.ToUpperInvariant()} audio");
+        (AudioCodec is null ? "no audio" : $"{AudioCodec.ToUpperInvariant()} audio") +
+        (Rotation == 0 ? "" : $", rotated {Rotation}°");
 
     /// <summary>
     /// Why the clips can't be joined losslessly (naming the first that differs from the first clip), or null.
@@ -70,22 +87,30 @@ public sealed class SourceInfo
 
     public TimeSpan End => StartTime + Duration;
 
-    /// <summary>
-    /// Why a frame-accurate (re-encoded) cut isn't available, or null if it is. Only 8-bit 4:2:0 H.264 is
-    /// supported: a re-encoded HEVC piece carries different parameter sets than the copied rest, which a
-    /// stream-copied MP4/MOV can't switch to (tested: decode errors).
-    /// </summary>
+    /// <summary>Why frame-accurate cuts aren't available for this clip, or null if they are.</summary>
     public string? PreciseUnavailableReason
     {
         get
         {
-            if (VideoCodec != "h264")
-                return $"Precise cuts work for H.264 only; this clip is {VideoCodec.ToUpperInvariant()}. " +
-                       "Re-encoded pieces can't be joined losslessly with the rest of an HEVC clip.";
-            if (PixelFormat is not ("yuv420p" or "yuvj420p"))
-                return $"Precise cuts need 8-bit 4:2:0 video; this clip is {PixelFormat}.";
-            if (X264Profile is null)
-                return $"Precise cuts don't support the H.264 profile \"{Profile}\".";
+            if (VideoCodec is not ("h264" or "hevc"))
+                return $"Precise needs H.264 or HEVC video; this clip is {VideoCodec.ToUpperInvariant()}.";
+            if (PixelFormat is not ("yuv420p" or "yuvj420p" or "yuv420p10le"))
+                return $"Precise needs 8- or 10-bit 4:2:0 video; this clip is {PixelFormat}.";
+            return null;
+        }
+    }
+
+    /// <summary>Why the Fast precise export isn't available for this clip, or null if it is.</summary>
+    public string? FastUnavailableReason
+    {
+        get
+        {
+            if (PreciseUnavailableReason is { } reason) return reason;
+            if (VideoCodec == "h264" && (PixelFormat == "yuv420p10le" || X264Profile is null))
+                return $"Fast doesn't support the H.264 profile \"{Profile}\".";
+            if (VideoCodec == "hevc" && !IsIsoBmff) return "Fast needs HEVC in an MP4 or MOV file.";
+            if (VideoCodec == "hevc" && AudioCodec is not (null or "aac" or "mp3" or "ac3" or "eac3"))
+                return $"Fast doesn't support {AudioCodec.ToUpperInvariant()} audio with HEVC.";
             return null;
         }
     }
@@ -122,17 +147,23 @@ public static class SourceInfoParser
         {
             if (!packets[i].Key) continue;
 
-            var clean = true;
+            // Leading pictures: decoded after the keyframe, shown before it.
+            TimeSpan? leadingStart = null;
+            TimeSpan? trailingDts = null;
             for (var j = i + 1; j < packets.Count && !packets[j].Key; j++)
             {
                 if (packets[j].Pts < packets[i].Pts)
                 {
-                    clean = false; // a leading picture: decoded after the keyframe, shown before it
-                    break;
+                    if (leadingStart is null || packets[j].Pts < leadingStart) leadingStart = packets[j].Pts;
+                    trailingDts = null;
+                }
+                else
+                {
+                    trailingDts ??= packets[j].Dts;
                 }
             }
 
-            keyframes.Add(new Keyframe(packets[i].Pts, packets[i].Dts, clean));
+            keyframes.Add(new Keyframe(packets[i].Pts, packets[i].Dts, leadingStart is null, leadingStart, trailingDts));
         }
 
         var frames = packets.Select(p => new VideoFrame(p.Pts, p.Dts)).OrderBy(f => f.Pts).ToList();

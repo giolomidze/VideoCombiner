@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text.RegularExpressions;
 using File = System.IO.File;
@@ -35,12 +36,14 @@ namespace VideoCombinerGUI
         }
 
         /// <summary>
-        /// Joins the entries, applying their cuts, in one stream-copy concat run. Cut points become concat
-        /// <c>inpoint</c>/<c>outpoint</c>/<c>duration</c> lines (see <see cref="CutPlanner"/>); frames a Precise cut
-        /// can't copy are re-encoded into short pieces first. Returns each entry's length in the output.
+        /// Joins the entries, applying their cuts. Without re-encoding when every cut is lossless; otherwise with
+        /// <paramref name="preciseMethod"/>. The file is written next to <paramref name="outputFileName"/> and moved
+        /// into place only when it's complete, so a failed or cancelled combine never damages an existing file.
+        /// Returns each entry's length in the output.
         /// </summary>
         public async Task<IReadOnlyList<TimeSpan>> CombineAsync(IReadOnlyList<ClipEntry> entries,
-            string outputFileName, CancellationToken cancellationToken = default)
+            string outputFileName, CancellationToken cancellationToken = default,
+            PreciseMethod preciseMethod = PreciseMethod.Full)
         {
             if (entries == null) throw new ArgumentNullException(nameof(entries));
             if (string.IsNullOrWhiteSpace(outputFileName))
@@ -48,29 +51,155 @@ namespace VideoCombinerGUI
             if (!File.Exists(_ffmpegPath))
                 throw new FileNotFoundException("FFmpeg executable not found.", _ffmpegPath);
 
+            var fullOutput = Path.GetFullPath(outputFileName);
+            if (entries.Any(e => string.Equals(Path.GetFullPath(e.FilePath), fullOutput, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException("The output can't replace one of the clips being combined.");
+            var partial = Path.Combine(Path.GetDirectoryName(fullOutput)!,
+                $".{Path.GetFileNameWithoutExtension(fullOutput)}-{Guid.NewGuid():N}{Path.GetExtension(fullOutput)}");
+
             var workDirectory = Directory.CreateTempSubdirectory("videocombiner-").FullName;
             try
             {
-                var (items, lengths) = await PrepareAsync(entries, workDirectory, cancellationToken);
+                // A stream-copy join of mismatched clips "succeeds" but writes a broken file, so refuse up front.
+                var sources = new Dictionary<string, SourceInfo>(StringComparer.OrdinalIgnoreCase);
+                if (entries.Count > 1 || entries.Any(e => e.IsTrimmed))
+                {
+                    foreach (var path in entries.Select(e => e.FilePath).Distinct(StringComparer.OrdinalIgnoreCase))
+                        sources[path] = await Probe.GetSourceInfoAsync(path, cancellationToken);
+                    if (SourceInfo.Incompatibility(entries.Select(e => sources[e.FilePath]).ToList()) is { } reason)
+                        throw new InvalidOperationException(reason);
+                }
+
+                var lengths = await GetEntryLengthsAsync(entries, cancellationToken);
                 _totalDuration = lengths.Sum(d => d.TotalSeconds);
 
-                var listPath = Path.Combine(workDirectory, "list.txt");
-                await File.WriteAllTextAsync(listPath, ConcatList.Build(items), cancellationToken);
+                if (NeedsReencoding(entries, sources) && preciseMethod == PreciseMethod.Full)
+                {
+                    var ranges = entries.Select(e => new ExportRange(sources[e.FilePath],
+                        e.Start ?? sources[e.FilePath].StartTime, e.End ?? sources[e.FilePath].End)).ToList();
+                    await RunFfmpegProcessAsync(info =>
+                    {
+                        foreach (var arg in PreciseExport.FullArguments(ranges, partial)) info.ArgumentList.Add(arg);
+                    }, cancellationToken);
+                }
+                else
+                {
+                    await JoinPiecesAsync(entries, sources, lengths, workDirectory, partial, cancellationToken);
+                }
 
-                await RunFfmpegProcessAsync(listPath, entries.FirstOrDefault()?.FilePath ?? "", outputFileName,
-                    cancellationToken);
-                await MonitorProcessingProgressAsync(outputFileName, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                File.Move(partial, fullOutput, overwrite: true);
+                ProcessingProgressChanged?.Invoke(100);
                 return lengths;
-            }
-            catch (OperationCanceledException)
-            {
-                TryDelete(outputFileName);
-                throw;
             }
             finally
             {
+                TryDelete(partial);
                 TryDeleteDirectory(workDirectory);
             }
+        }
+
+        /// <summary>Whether combining these entries re-encodes anything.</summary>
+        public static bool NeedsReencoding(IReadOnlyList<ClipEntry> entries, IReadOnlyDictionary<string, SourceInfo> sources) =>
+            entries.Any(e => e.IsTrimmed && CutPlanner.Plan(e, sources[e.FilePath]).Any(p => p is EncodePiece));
+
+        /// <summary>
+        /// Joins whole files, copied pieces and re-encoded pieces with the concat demuxer (<c>-c copy</c>). HEVC with
+        /// re-encoded pieces goes through MPEG-TS, so each piece carries its own decoder settings (<c>hev1</c>).
+        /// </summary>
+        private async Task JoinPiecesAsync(IReadOnlyList<ClipEntry> entries, IReadOnlyDictionary<string, SourceInfo> sources,
+            IReadOnlyList<TimeSpan> lengths, string workDirectory, string output, CancellationToken cancellationToken)
+        {
+            var reencoded = NeedsReencoding(entries, sources);
+            if (reencoded && entries.Select(e => sources[e.FilePath].FastUnavailableReason).FirstOrDefault(r => r != null) is { } reason)
+                throw new InvalidOperationException(reason);
+            var inBand = reencoded && sources[entries[0].FilePath].VideoCodec == "hevc";
+
+            var items = new List<ConcatItem>();
+            var number = 0;
+            string NextPath(string extension) => Path.Combine(workDirectory, $"piece-{++number}{extension}");
+            async Task Add(string path, TimeSpan? duration)
+            {
+                if (inBand)
+                {
+                    var stream = NextPath(".ts");
+                    await RunToolAsync(PreciseExport.ToTransportStreamArguments(path, sources[entries[0].FilePath].AudioTrackCount > 0, stream), cancellationToken);
+                    path = stream;
+                }
+                items.Add(new ConcatItem(path, Duration: duration));
+            }
+
+            for (var i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
+                if (!entry.IsTrimmed)
+                {
+                    await Add(entry.FilePath, inBand ? lengths[i] : null);
+                    continue;
+                }
+
+                var source = sources[entry.FilePath];
+                foreach (var piece in CutPlanner.Plan(entry, source))
+                {
+                    switch (piece)
+                    {
+                        case CopyPiece { IsWholeFile: true }:
+                            await Add(entry.FilePath, piece.Length);
+                            break;
+                        case CopyPiece copy when !source.IsIsoBmff:
+                            items.Add(ConcatList.FromPiece(copy)); // MKV etc.: in/out points work there (tested)
+                            break;
+                        case CopyPiece copy:
+                            var copied = NextPath(Path.GetExtension(entry.FilePath));
+                            await RunToolAsync(PreciseExport.CopyPieceArguments(source, copy, copied), cancellationToken);
+                            if (source.VideoCodec == "hevc" &&
+                                source.Keyframes.Any(k => k.Pts == copy.InPoint && !k.IsClean))
+                            {
+                                var (position, size) = await Probe.GetFirstVideoPacketAsync(copied, cancellationToken);
+                                HevcSplice.MarkSplicePoint(copied, position, size);
+                            }
+                            await Add(copied, copy.Length);
+                            break;
+                        case EncodePiece encode:
+                            var rendered = NextPath(Path.GetExtension(entry.FilePath));
+                            await RunToolAsync(PreciseExport.EncodePieceArguments(source, encode.Start,
+                                encode.Start + encode.Length, rendered), cancellationToken);
+                            await Add(rendered, encode.Length);
+                            break;
+                    }
+                }
+            }
+
+            var listPath = Path.Combine(workDirectory, "list.txt");
+            await File.WriteAllTextAsync(listPath, ConcatList.Build(items), cancellationToken);
+            var rotation = inBand ? sources[entries[0].FilePath].Rotation : 0; // MPEG-TS doesn't carry it
+            var arguments = BuildArguments(listPath, entries.FirstOrDefault()?.FilePath ?? "", output,
+                inBand && PreciseExport.IsIsoBmff(output), rotation,
+                sources.Count > 0 ? sources[entries[0].FilePath].TimeBaseDenominator : 0);
+            await RunFfmpegProcessAsync(info => info.Arguments = arguments, cancellationToken);
+        }
+
+        /// <summary>Runs FFmpeg on a short preparation step.</summary>
+        private async Task RunToolAsync(IReadOnlyList<string> arguments, CancellationToken cancellationToken)
+        {
+            var startInfo = new ProcessStartInfo(_ffmpegPath)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+            };
+            foreach (var arg in arguments) startInfo.ArgumentList.Add(arg);
+
+            using var process = Process.Start(startInfo)!;
+            string stderr;
+            await using (cancellationToken.Register(() => ProcessRunner.Kill(process)))
+            {
+                stderr = await process.StandardError.ReadToEndAsync(CancellationToken.None);
+                await process.WaitForExitAsync(CancellationToken.None);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (process.ExitCode != 0)
+                throw new Exception("FFmpeg couldn't prepare a piece." + Environment.NewLine + stderr.Trim());
         }
 
         /// <summary>
@@ -96,115 +225,6 @@ namespace VideoCombinerGUI
                     : await Probe.GetDurationAsync(entry.FilePath, cancellationToken));
             }
             return lengths;
-        }
-
-        private async Task<(List<ConcatItem> Items, List<TimeSpan> Lengths)> PrepareAsync(
-            IReadOnlyList<ClipEntry> entries, string workDirectory, CancellationToken cancellationToken)
-        {
-            // A stream-copy join of mismatched clips "succeeds" but writes a broken file, so refuse up front.
-            if (entries.Count > 1)
-            {
-                var sources = await Task.WhenAll(entries.Select(e => e.FilePath)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .Select(path => Probe.GetSourceInfoAsync(path, cancellationToken)));
-                if (SourceInfo.Incompatibility(sources) is { } reason) throw new InvalidOperationException(reason);
-            }
-
-            var items = new List<ConcatItem>();
-            var lengths = new List<TimeSpan>(entries.Count);
-            var pieceNumber = 0;
-
-            foreach (var entry in entries)
-            {
-                if (!entry.IsTrimmed)
-                {
-                    items.Add(new ConcatItem(entry.FilePath));
-                    lengths.Add(await Probe.GetDurationAsync(entry.FilePath, cancellationToken));
-                    continue;
-                }
-
-                var source = await Probe.GetSourceInfoAsync(entry.FilePath, cancellationToken);
-                foreach (var piece in CutPlanner.Plan(entry, source))
-                {
-                    switch (piece)
-                    {
-                        case CopyPiece copy:
-                            items.Add(ConcatList.FromPiece(copy));
-                            break;
-                        case EncodePiece encode:
-                            var rendered = Path.Combine(workDirectory,
-                                $"piece-{++pieceNumber}{Path.GetExtension(entry.FilePath)}");
-                            await RenderPieceAsync(source, encode, rendered, cancellationToken);
-                            items.Add(new ConcatItem(rendered, Duration: encode.Length));
-                            break;
-                    }
-                }
-                lengths.Add(CutPlanner.Length(entry, source));
-            }
-
-            return (items, lengths);
-        }
-
-        /// <summary>
-        /// Re-encodes the frames displayed in [Start, Start + Length) so they can be joined with stream-copied
-        /// pieces.
-        /// <list type="bullet">
-        /// <item>Video: libx264 with the source's profile, pixel format, color tags and (MP4/MOV) time base, because
-        /// "All files must have the same streams (same codecs, same time base, etc.)" (ffmpeg-formats, concat).</item>
-        /// <item>Seeking: <c>-seek_timestamp 1</c> makes the input <c>-ss</c> "an actual timestamp, ... not offset by
-        /// the start time of the file" (ffmpeg docs), matching the file-timeline times used everywhere else. The
-        /// input <c>-ss</c> goes to the keyframe at or before Start; the output <c>-ss</c> then "decodes but discards
-        /// input until the timestamps reach position", which also trims the stream-copied audio (an input
-        /// <c>-ss</c> alone keeps copied audio from the keyframe on: tested).</item>
-        /// </list>
-        /// </summary>
-        private async Task RenderPieceAsync(SourceInfo source, EncodePiece piece, string outputPath,
-            CancellationToken cancellationToken)
-        {
-            var seekTo = source.StartTime;
-            foreach (var k in source.Keyframes)
-            {
-                if (k.Pts > piece.Start) break;
-                seekTo = k.Pts;
-            }
-
-            var args = new List<string>
-            {
-                "-v", "error", "-y",
-                "-seek_timestamp", "1", "-ss", ConcatList.Seconds(seekTo), "-i", source.FilePath,
-                "-ss", ConcatList.Seconds(piece.Start - seekTo), "-t", ConcatList.Seconds(piece.Length),
-                "-map", "0:v:0", "-map", "0:a?",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "16",
-                "-profile:v", source.X264Profile!, "-pix_fmt", source.PixelFormat!,
-                "-c:a", "copy",
-            };
-            if (source.ColorSpace is { } colorSpace) args.AddRange(["-colorspace", colorSpace]);
-            if (source.ColorTransfer is { } transfer) args.AddRange(["-color_trc", transfer]);
-            if (source.ColorPrimaries is { } primaries) args.AddRange(["-color_primaries", primaries]);
-            if (source.TimeBaseDenominator > 0 &&
-                Path.GetExtension(outputPath).ToLowerInvariant() is ".mp4" or ".mov" or ".m4v")
-                args.AddRange(["-video_track_timescale", source.TimeBaseDenominator.ToString()]);
-            args.Add(outputPath);
-
-            var startInfo = new ProcessStartInfo(_ffmpegPath)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardError = true,
-            };
-            foreach (var arg in args) startInfo.ArgumentList.Add(arg);
-
-            using var process = Process.Start(startInfo)!;
-            string stderr;
-            await using (cancellationToken.Register(() => ProcessRunner.Kill(process)))
-            {
-                stderr = await process.StandardError.ReadToEndAsync(CancellationToken.None);
-                await process.WaitForExitAsync(CancellationToken.None);
-            }
-            cancellationToken.ThrowIfCancellationRequested();
-            if (process.ExitCode != 0)
-                throw new Exception($"FFmpeg couldn't re-encode part of {Path.GetFileName(source.FilePath)}." +
-                                    Environment.NewLine + stderr.Trim());
         }
 
         private static void TryDelete(string path)
@@ -235,8 +255,7 @@ namespace VideoCombinerGUI
             }
         }
 
-        private async Task RunFfmpegProcessAsync(string tempFileList, string firstInputFile, string outputFileName,
-            CancellationToken cancellationToken)
+        private async Task RunFfmpegProcessAsync(Action<ProcessStartInfo> configure, CancellationToken cancellationToken)
         {
             if (!File.Exists(_ffmpegPath))
             {
@@ -248,13 +267,14 @@ namespace VideoCombinerGUI
                 StartInfo = new ProcessStartInfo
                 {
                     FileName = _ffmpegPath,
-                    Arguments = BuildArguments(tempFileList, firstInputFile, outputFileName),
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardError = true,
                     RedirectStandardOutput = true
                 }
             };
+
+            configure(_ffmpegProcess.StartInfo);
 
             var errorLines = new Queue<string>();
             _ffmpegProcess.OutputDataReceived += (_, e) => { if (e.Data != null) OnProcessingProgressReceived(e.Data); };
@@ -313,10 +333,14 @@ namespace VideoCombinerGUI
         ///   non-standard keys like <c>com.apple.quicktime.*</c> survive;
         /// - the timecode track, which the MOV muxer rebuilds from the video stream's timecode tag.
         /// </summary>
-        public static string BuildArguments(string fileListPath, string firstInputFile, string outputFileName)
+        public static string BuildArguments(string fileListPath, string firstInputFile, string outputFileName,
+            bool inBandHevc = false, int rotation = 0, int timeScale = 0)
         {
-            var concatInput = $"-y -f concat -safe 0 -i \"{fileListPath}\"";
-            var output = $"-c copy \"{outputFileName}\" -progress pipe:1 -loglevel error";
+            var rotate = rotation == 0 ? "" : $"-display_rotation:v:0 {rotation} ";
+            var concatInput = $"-y {rotate}-f concat -safe 0 -i \"{fileListPath}\"";
+            var tag = inBandHevc ? "-tag:v hev1 " : "";
+            var scale = timeScale > 0 && PreciseExport.IsIsoBmff(outputFileName) ? $"-video_track_timescale {timeScale} " : "";
+            var output = $"-c copy {tag}{scale}\"{outputFileName}\" -progress pipe:1 -loglevel error";
 
             if (!string.Equals(Path.GetExtension(outputFileName), ".mov", StringComparison.OrdinalIgnoreCase))
                 return $"{concatInput} {output}";
@@ -331,35 +355,21 @@ namespace VideoCombinerGUI
 
             ProcessingProgressReceived?.Invoke(data);
 
-            var timeMatch = Regex.Match(data, @"time=(\d+:\d+:\d+.\d+)");
-            if (timeMatch.Success)
-            {
-                var time = TimeSpan.Parse(timeMatch.Groups[1].Value);
-                var progress = (_totalDuration > 0) ? (time.TotalSeconds / _totalDuration) * 100 : 0;
-                ProcessingProgressChanged?.Invoke(progress);
-            }
+            if (ParseProgress(data, _totalDuration) is { } progress) ProcessingProgressChanged?.Invoke(progress);
         }
 
-        private async Task MonitorProcessingProgressAsync(string outputFileName, CancellationToken cancellationToken)
+        /// <summary>
+        /// Percentage for an FFmpeg progress line (<c>out_time=00:00:01.500000</c>), or null when it has none. FFmpeg's
+        /// first lines can hold a meaningless time (tested: 2562047788 hours), so those are ignored.
+        /// </summary>
+        public static double? ParseProgress(string line, double totalSeconds)
         {
-            const int refreshInterval = 500; // milliseconds
-            var fileInfo = new FileInfo(outputFileName);
-            long previousSize = 0;
-
-            while ((_ffmpegProcess != null && !_ffmpegProcess.HasExited) || previousSize != fileInfo.Length)
-            {
-                await Task.Delay(refreshInterval, cancellationToken);
-                fileInfo.Refresh();
-
-                if (previousSize != fileInfo.Length)
-                {
-                    double progress = (double)fileInfo.Length / (fileInfo.Length + 1) * 100;
-                    previousSize = fileInfo.Length;
-                    ProcessingProgressChanged?.Invoke(Math.Min(progress, 100));
-                }
-            }
-
-            ProcessingProgressChanged?.Invoke(100);
+            var match = Regex.Match(line, @"time=(\d{1,4}):(\d{2}):(\d{2}(?:\.\d+)?)(?!\d)");
+            if (!match.Success || totalSeconds <= 0) return null;
+            var seconds = int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture) * 3600 +
+                          int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture) * 60 +
+                          double.Parse(match.Groups[3].Value, CultureInfo.InvariantCulture);
+            return Math.Min(seconds / totalSeconds * 100, 100);
         }
 
         public void Dispose()

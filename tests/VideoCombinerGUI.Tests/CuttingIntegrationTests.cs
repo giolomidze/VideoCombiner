@@ -48,8 +48,8 @@ public class CuttingIntegrationTests : IDisposable
 
         var info = await combiner.Probe.GetSourceInfoAsync(clip, TestContext.Current.CancellationToken);
 
-        Assert.Contains(info.Keyframes.Skip(1), k => !k.IsClean);
-        Assert.NotNull(info.PreciseUnavailableReason);
+        Assert.Contains(info.Keyframes.Skip(1), k => !k.IsClean && k.LeadingStart < k.Pts);
+        Assert.Null(info.PreciseUnavailableReason);
     }
 
     [Theory]
@@ -85,25 +85,6 @@ public class CuttingIntegrationTests : IDisposable
         Assert.Equal(6.0, lengths[0].TotalSeconds, 0.05);
         Assert.Equal([2.0, 1.0], lengths.Skip(1).Select(l => Math.Round(l.TotalSeconds, 6)));
         Assert.Equal(180 + 60 + 30, await CountVideoFramesAsync(ffmpeg, output));
-        Assert.Equal("", await DecodeErrorsAsync(ffmpeg, output));
-    }
-
-    [Fact]
-    public async Task CombineAsync_SnapOnOpenGop_UsesACleanKeyframe_NoDecodeErrors()
-    {
-        var ffmpeg = RequireFfmpeg();
-        var clip = await MakeClipAsync(ffmpeg, "open.MOV", X265Open);
-        var combiner = new VideoCombiner(ffmpeg);
-        var info = await combiner.Probe.GetSourceInfoAsync(clip, TestContext.Current.CancellationToken);
-        var start = CutPlanner.ResolveStart(info, CutMode.Snap, TimeSpan.FromSeconds(3.5));
-        Assert.Contains(info.Keyframes, k => k.Pts == start && k.IsClean);
-
-        var entries = new List<ClipEntry> { new(clip), new(clip) { Start = start } };
-        var output = Path.Combine(_dir, "out.mov");
-        await combiner.CombineAsync(entries, output, TestContext.Current.CancellationToken);
-
-        var expected = 180 + (int)Math.Round((TimeSpan.FromSeconds(6) - start).TotalSeconds * 30);
-        Assert.Equal(expected, await CountVideoFramesAsync(ffmpeg, output));
         Assert.Equal("", await DecodeErrorsAsync(ffmpeg, output));
     }
 

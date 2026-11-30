@@ -53,7 +53,7 @@ public static class CutPlanner
         foreach (var k in source.Keyframes)
         {
             if (k.Pts > time) break;
-            if (k.IsClean) best = k;
+            if (source.CanStartAt(k)) best = k;
         }
         return best?.Pts ?? (source.Keyframes.Count > 0 ? source.Keyframes[0].Pts : source.StartTime);
     }
@@ -68,7 +68,15 @@ public static class CutPlanner
         if (!source.HasBFrames) return end;
         foreach (var k in source.Keyframes)
         {
-            if (k.Pts >= end && k.Dts is not null) return k.Pts;
+            if (k.Dts is null) continue;
+            if (k.IsClean)
+            {
+                if (k.Pts >= end) return k.Pts;
+                continue;
+            }
+            // Open GOP: the frames before the keyframe are stored after it, so keep up to and including the keyframe.
+            var next = FrameAfter(source, k.Pts);
+            if (next >= end) return k.TrailingDts is null ? null : next;
         }
         return null;
     }
@@ -143,13 +151,13 @@ public static class CutPlanner
             return [Copy(source, snappedStart, snappedEnd)];
         }
 
-        var needsHead = start is { } st && !IsCleanKeyframe(source, st);
-        var needsTail = end is { } en && source.HasBFrames && !IsKeyframeWithDts(source, en);
+        var needsHead = start is { } st && !source.Keyframes.Any(k => k.Pts == st && source.CanStartAt(k));
+        var needsTail = end is { } en && source.HasBFrames && LosslessEndDts(source, en) is null;
 
         // The copied middle starts at the first clean keyframe after a re-encoded head, and ends at the last
-        // keyframe before a re-encoded tail.
-        var copyStart = needsHead ? First(source.Keyframes, k => k.IsClean && k.Pts > from)?.Pts : start;
-        var copyEnd = needsTail ? Last(source.Keyframes, k => k.Pts <= to && k.Dts is not null)?.Pts ?? from : end;
+        // keyframe (before its leading pictures) before a re-encoded tail.
+        var copyStart = needsHead ? First(source.Keyframes, k => source.CanStartAt(k) && k.Pts > from)?.Pts : start;
+        var copyEnd = needsTail ? (Last(source.Keyframes, k => k.Pts <= to && k.Dts is not null) is { } last ? last.LeadingStart ?? last.Pts : from) : end;
 
         // No usable keyframe between the cut points: re-encode the whole range.
         if (needsHead && (copyStart is null || (copyEnd ?? source.End) <= copyStart.Value))
@@ -176,18 +184,26 @@ public static class CutPlanner
     /// </summary>
     private static TimeSpan DecodingTimeOf(SourceInfo source, TimeSpan pts)
     {
-        foreach (var k in source.Keyframes)
-            if (k.Pts == pts && k.Dts is { } kd) return kd;
+        if (LosslessEndDts(source, pts) is { } boundary) return boundary;
         foreach (var f in source.Frames)
             if (f.Pts == pts && f.Dts is { } fd) return fd;
         return pts;
     }
 
-    private static bool IsCleanKeyframe(SourceInfo source, TimeSpan pts) =>
-        source.Keyframes.Any(k => k.Pts == pts && k.IsClean);
-
-    private static bool IsKeyframeWithDts(SourceInfo source, TimeSpan pts) =>
-        source.Keyframes.Any(k => k.Pts == pts && k.Dts is not null);
+    /// <summary>
+    /// The decoding time at which everything shown before <paramref name="end"/> has been read and nothing after it,
+    /// when that's a lossless boundary: a closed GOP's keyframe, or around an open GOP's keyframe, either before its
+    /// leading pictures or right after the keyframe itself.
+    /// </summary>
+    private static TimeSpan? LosslessEndDts(SourceInfo source, TimeSpan end)
+    {
+        foreach (var k in source.Keyframes)
+        {
+            if (k.IsClean ? k.Pts == end : k.LeadingStart == end) return k.Dts;
+            if (!k.IsClean && k.TrailingDts is not null && FrameAfter(source, k.Pts) == end) return k.TrailingDts;
+        }
+        return null;
+    }
 
     private static int LastIndexAtOrBefore(IReadOnlyList<VideoFrame> frames, TimeSpan time)
     {

@@ -22,8 +22,11 @@ VideoCombiner is a Windows desktop app (C#, WPF, .NET 8) that joins multiple vid
   - **Snap (lossless, default):** cut points sit on keyframes (ticks on the seek bar), so nothing is re-encoded.
     The start moves back and the end moves forward to the nearest keyframe, so you may keep up to one keyframe
     interval (often 1–2 s) more than you marked, never less.
-  - **Precise (H.264 only):** cuts on the exact frame. Only the frames between a cut and the nearest keyframe are
-    re-encoded (high-quality x264); everything else is copied untouched.
+  - **Precise (H.264 and HEVC, including iPhone):** cuts on the exact frame. When you combine, choose how:
+    - **Full (default):** re-encodes everything into one uniform file (`hvc1` for HEVC). Most compatible, slower.
+    - **Fast:** re-encodes only the frames between a cut and the nearest keyframe and copies the rest. Decoder settings
+      then change inside the file (HEVC uses `hev1`), which some players, notably Apple's, may not play.
+- A combine can be cancelled, and the output file is replaced only once the new one is complete
 
 ## Limitations
 
@@ -36,11 +39,11 @@ VideoCombiner is a Windows desktop app (C#, WPF, .NET 8) that joins multiple vid
   isn't in the combined file.
 - **Metadata comes from the first clip.** Per-clip metadata (for example each clip's own location) isn't merged.
 - **Windows only**, because it uses WPF.
-- **Precise cuts work for H.264 (8-bit 4:2:0) only.** For HEVC (including iPhone footage) only Snap is available: a
-  re-encoded HEVC piece carries different parameter sets than the copied rest of the clip, and a stream-copied
-  MP4/MOV can't switch between them (it produces decode errors).
-- **Open-GOP video** (for example x265's default) has keyframes whose first frames depend on the previous group of
-  frames. Snap skips those keyframes and uses the nearest one that can start cleanly, which may be further back.
+- **Precise needs 8- or 10-bit 4:2:0 H.264 or HEVC.** Re-encoding drops Dolby Vision data; HDR (HLG/HDR10 color) stays.
+- **Snap on open-GOP HEVC** (iPhone footage): splitting a clip and keeping both halves shows one frame twice at the
+  split, because the frames before a keyframe are stored after it. Deleting either half leaves no repeat.
+- **Open-GOP H.264, and open-GOP HEVC in MKV:** Snap goes back to a keyframe that can start cleanly, which may be
+  further away.
 - **Cut ends with B-frames.** Audio stops where the video's last kept frame is decoded, so the very end of a cut piece
   can lose a few tens of milliseconds of audio.
 
@@ -112,7 +115,9 @@ dotnet test VideoCombinerGUI.sln --filter "Category!=Integration"
 | `VideoCombiner.cs`        | Core logic: plans cuts, runs FFmpeg, reports progress       |
 | `ClipEntry.cs`            | A list entry: source file, cut points and cut mode          |
 | `CutPlanner.cs`           | Turns cut points into stream-copied and re-encoded pieces   |
-| `ConcatList.cs`           | Writes the concat demuxer's file list (in/out points)       |
+| `ConcatList.cs`           | Writes the concat demuxer's file list                       |
+| `PreciseExport.cs`        | FFmpeg arguments for copied and re-encoded pieces           |
+| `HevcSplice.cs`           | Marks a cut HEVC piece's first keyframe as a splice point   |
 | `MediaProbe.cs`, `SourceInfo.cs` | Reads durations, keyframes and stream info with ffprobe |
 | `Sequence.cs`             | The clips end to end: timeline/source mapping, frame steps  |
 | `TimelineLayout.cs`       | Timeline placement and time formatting                      |

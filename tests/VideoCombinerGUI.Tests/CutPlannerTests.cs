@@ -80,11 +80,56 @@ public class CutPlannerTests
         Assert.Equal(S(73 / 30.0), end);
     }
 
-    [Fact]
-    public void ResolveStart_Precise_UsesTheFrameAtThePlayhead_ButFallsBackToSnapForHevc()
+    [Theory]
+    [InlineData("h264", "High")]
+    [InlineData("hevc", "Main")]
+    public void ResolveStart_Precise_UsesTheFrameAtThePlayhead(string codec, string profile)
     {
-        Assert.Equal(S(72 / 30.0), CutPlanner.ResolveStart(Source(), CutMode.Precise, S(2.41)));
-        Assert.Equal(S(2), CutPlanner.ResolveStart(Source(codec: "hevc", profile: "Main"), CutMode.Precise, S(2.41)));
+        Assert.Equal(S(72 / 30.0), CutPlanner.ResolveStart(Source(codec: codec, profile: profile), CutMode.Precise, S(2.41)));
+    }
+
+    /// <summary>Open GOP like iPhone HEVC: the 3 frames shown before each keyframe (after the first) are stored after it.</summary>
+    private static SourceInfo OpenGop(string codec = "hevc")
+    {
+        var source = Source(codec: codec, profile: "Main");
+        return new SourceInfo
+        {
+            FilePath = @"C:\v\clip.mov", StartTime = source.StartTime, Duration = source.Duration, VideoCodec = codec,
+            Profile = "Main", PixelFormat = "yuv420p", HasBFrames = true, Frames = source.Frames,
+            Keyframes = source.Keyframes.Select((k, i) => i == 0 ? k
+                : k with { IsClean = false, LeadingStart = k.Pts - S(3 / 30.0), TrailingDts = k.Pts - S(1 / 30.0) }).ToList(),
+        };
+    }
+
+    [Fact]
+    public void Snap_OpenGopHevc_StartsAtTheKeyframe_AndEndsRightAfterOne()
+    {
+        var source = OpenGop();
+
+        Assert.Equal(S(2), CutPlanner.SnapStart(source, S(2.4)));
+        Assert.Equal(S(3 + 1 / 30.0), CutPlanner.SnapEnd(source, S(2.4))); // keeps the frames stored after the keyframe
+        var piece = Assert.IsType<CopyPiece>(Assert.Single(CutPlanner.Plan(
+            new ClipEntry(source.FilePath) { Start = S(2), End = S(3 + 1 / 30.0) }, source)));
+        Assert.Equal(source.Keyframes[3].TrailingDts, piece.OutPoint);
+    }
+
+    [Fact]
+    public void Snap_OpenGopH264_StillGoesBackToACleanKeyframe()
+    {
+        Assert.Equal(S(0), CutPlanner.SnapStart(OpenGop("h264"), S(2.4)));
+    }
+
+    [Fact]
+    public void Plan_PreciseOpenGop_TailStartsBeforeTheLeadingPictures()
+    {
+        var source = OpenGop();
+
+        var pieces = CutPlanner.Plan(new ClipEntry(source.FilePath) { Start = S(2), End = S(4.5), Mode = CutMode.Precise }, source);
+
+        var copy = Assert.IsType<CopyPiece>(pieces[0]);
+        Assert.Equal((S(2), source.Keyframes[4].Dts), (copy.InPoint!.Value, copy.OutPoint));
+        var tail = Assert.IsType<EncodePiece>(pieces[1]);
+        Assert.Equal((source.Keyframes[4].LeadingStart, S(4.5)), ((TimeSpan?)tail.Start, tail.Start + tail.Length));
     }
 
     [Fact]
@@ -158,30 +203,22 @@ public class CutPlannerTests
         Assert.Equal((S(2.2), S(0.6)), (piece.Start, piece.Length));
     }
 
-    [Fact]
-    public void Plan_PreciseOnHevc_FallsBackToLosslessSnap()
-    {
-        var source = Source(codec: "hevc", profile: "Main");
-
-        Assert.NotNull(source.PreciseUnavailableReason);
-        var piece = Assert.IsType<CopyPiece>(Assert.Single(CutPlanner.Plan(Entry(2.4, 4.5, CutMode.Precise), source)));
-        Assert.Equal(S(2), piece.InPoint);
-    }
-
     [Theory]
-    [InlineData("h264", "High", "yuv420p", true)]
-    [InlineData("h264", "Constrained Baseline", "yuv420p", true)]
-    [InlineData("h264", "High 10", "yuv420p10le", false)]
-    [InlineData("hevc", "Main", "yuv420p", false)]
-    public void PreciseUnavailableReason_OnlyFor8Bit420H264(string codec, string profile, string pixFmt, bool ok)
+    [InlineData("h264", "High", "yuv420p", true, true)]
+    [InlineData("hevc", "Main", "yuv420p", true, true)]
+    [InlineData("hevc", "Main 10", "yuv420p10le", true, true)]
+    [InlineData("h264", "High 10", "yuv420p10le", true, false)]
+    [InlineData("hevc", "Rext", "yuv422p10le", false, false)]
+    [InlineData("vp9", "Profile 0", "yuv420p", false, false)]
+    public void PreciseAvailability_ByFormat(string codec, string profile, string pixFmt, bool full, bool fast)
     {
         var source = new SourceInfo
         {
-            FilePath = "x", StartTime = default, Duration = default, VideoCodec = codec, Profile = profile,
+            FilePath = "x.mov", StartTime = default, Duration = default, VideoCodec = codec, Profile = profile,
             PixelFormat = pixFmt, Frames = [], Keyframes = [],
         };
 
-        Assert.Equal(ok, source.PreciseUnavailableReason is null);
+        Assert.Equal((full, fast), (source.PreciseUnavailableReason is null, source.FastUnavailableReason is null));
     }
 
     [Fact]

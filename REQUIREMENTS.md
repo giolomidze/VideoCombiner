@@ -80,8 +80,9 @@ The application allows users to add multiple video files through a drag-and-drop
 - **FR-8.1**: The user shall be able to set a start and an end point for each clip in the list; the frame shown when the end is set is the last one kept
 - **FR-8.2**: The user shall be able to split a clip at the playhead into two list entries for the same file; removing a piece cuts it out
 - **FR-8.3**: Each clip shall have a cut mode: Snap (default) or Precise
-- **FR-8.4**: Snap cuts shall not re-encode: the start moves back to the nearest clean keyframe (one whose group of frames doesn't reference earlier frames), and the end moves forward to the next keyframe when the video has B-frames (exact otherwise)
-- **FR-8.5**: Precise cuts shall be frame-accurate, re-encoding only the frames between each cut point and the nearest usable keyframe; they shall be available only for 8-bit 4:2:0 H.264, and otherwise explained and disabled
+- **FR-8.4**: Snap cuts shall not re-encode: the start moves back to a keyframe a piece can start at, and the end forward to a keyframe boundary when the video has B-frames (exact otherwise). Open-GOP HEVC in MP4/MOV shall be supported
+- **FR-8.5**: Precise cuts shall be frame-accurate for 8- and 10-bit 4:2:0 H.264 and HEVC, exported by re-encoding everything (Full, default) or only the frames near cuts (Fast); the reason shall be visible when a choice isn't available
+- **FR-8.9**: Combining shall be cancellable, and shall replace an existing output file only once the new one is complete
 - **FR-8.6**: Playback and the combined output shall apply every clip's cuts, and the timeline shall show each piece's cut length
 - **FR-8.8**: Edits shall act on the piece under the playhead and be undoable
 - **FR-8.7**: Cuts shall preserve the MOV behaviour of FR-2.4 (all tracks, timecode, first clip's metadata)
@@ -103,7 +104,7 @@ The application allows users to add multiple video files through a drag-and-drop
 ### 3.3 File Format Support
 - **TR-3.1**: Input formats: MP4, AVI, MKV, WebM, MOV
 - **TR-3.2**: Output formats: MP4, MOV, MKV, AVI, WebM (default: inputs' shared format, else MP4)
-- **TR-3.3**: The application shall use FFmpeg's concat demuxer format for file list generation; cuts are written as `inpoint` (keyframe presentation time), `outpoint` (the boundary keyframe's decoding time, exactly as probed) and `duration` directives, and paths are quoted per FFmpeg's quoting rules
+- **TR-3.3**: The application shall join pieces with FFmpeg's concat demuxer. In MP4/MOV, copied pieces are cut by packet timestamps and, for open-GOP HEVC, marked as splice points; other containers use `inpoint`/`outpoint`/`duration`. Full exports use the trim and concat filters
 
 ### 3.4 Process Management
 - **TR-4.1**: The application shall execute FFmpeg as a separate process

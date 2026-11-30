@@ -77,10 +77,17 @@ public sealed class MediaProbe
 
         var (_, audioOutput) = await RunAsync(
         [
-            "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name",
+            "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name",
             "-of", "default=noprint_wrappers=1:nokey=1", file,
         ], cancellationToken);
-        var audioCodec = audioOutput.Trim() is { Length: > 0 } a ? a : null;
+        var audioCodecs = audioOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        var (_, sideData) = await RunAsync(
+        [
+            "-v", "error", "-select_streams", "v:0", "-show_entries", "stream_side_data=side_data_type,rotation",
+            "-of", "default=nw=1", file,
+        ], cancellationToken);
+        var sideValues = SourceInfoParser.ParseKeyValues(sideData);
 
         var (frames, keyframes) = SourceInfoParser.ParsePackets(packetOutput);
         return new SourceInfo
@@ -100,10 +107,28 @@ public sealed class MediaProbe
             ColorPrimaries = SourceInfoParser.KnownColorValue(values, "color_primaries"),
             Width = int.TryParse(values.GetValueOrDefault("width"), out var w) ? w : 0,
             Height = int.TryParse(values.GetValueOrDefault("height"), out var h) ? h : 0,
-            AudioCodec = audioCodec,
+            AudioCodec = audioCodecs.FirstOrDefault(),
+            AudioTrackCount = audioCodecs.Length,
+            Rotation = int.TryParse(sideValues.GetValueOrDefault("rotation"), out var rotation) ? rotation : 0,
+            HasDolbyVision = sideData.Contains("DOVI configuration record"),
             Frames = frames,
             Keyframes = keyframes,
         };
+    }
+
+    /// <summary>File position and size of the first video packet.</summary>
+    public async Task<(long Position, int Size)> GetFirstVideoPacketAsync(string file, CancellationToken cancellationToken)
+    {
+        var (exitCode, output) = await RunAsync(
+        [
+            "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
+            "-show_entries", "packet=pos,size", "-of", "default=nw=1", file,
+        ], cancellationToken);
+        var values = SourceInfoParser.ParseKeyValues(output);
+        if (exitCode != 0 || !long.TryParse(values.GetValueOrDefault("pos"), out var position) ||
+            !int.TryParse(values.GetValueOrDefault("size"), out var size))
+            throw new InvalidOperationException($"Couldn't read the first frame of {Path.GetFileName(file)}.");
+        return (position, size);
     }
 
     /// <summary>

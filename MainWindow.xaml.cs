@@ -61,6 +61,7 @@ namespace VideoCombinerGUI
 
         // UI state
         private bool _isCombining;
+        private CancellationTokenSource? _combineCts;
         private bool _isSeekDragging;
         private bool _updatingSeekSlider;
         private bool _updatingRadios;
@@ -127,6 +128,12 @@ namespace VideoCombinerGUI
 
         private async void CombineButton_Click(object sender, RoutedEventArgs e)
         {
+            if (_isCombining)
+            {
+                _combineCts?.Cancel();
+                return;
+            }
+
             if (VideoListBox.Items.Count == 0)
             {
                 MessageBox.Show("No videos selected for combining.", "Warning", MessageBoxButton.OK,
@@ -164,14 +171,20 @@ namespace VideoCombinerGUI
             try
             {
                 _isCombining = true;
+                _combineCts = new CancellationTokenSource();
                 UpdateActionButtons();
 
-                await _videoCombiner.CombineAsync(_videoFiles.ToList(), outputFileName);
+                var method = FastExportRadio.IsChecked == true ? PreciseMethod.Fast : PreciseMethod.Full;
+                await _videoCombiner.CombineAsync(_videoFiles.ToList(), outputFileName, _combineCts.Token, method);
 
                 MessageBox.Show("Videos combined successfully!", "Success", MessageBoxButton.OK,
                     MessageBoxImage.Information);
                 _undo.Clear();
                 _videoFiles.Clear();
+            }
+            catch (OperationCanceledException)
+            {
+                PreviewStatusText.Text = "Combine cancelled. No file was changed.";
             }
             catch (Exception ex)
             {
@@ -181,6 +194,8 @@ namespace VideoCombinerGUI
             finally
             {
                 _isCombining = false;
+                _combineCts?.Dispose();
+                _combineCts = null;
                 UpdateActionButtons();
                 ResetProgressBar();
             }
@@ -579,8 +594,7 @@ namespace VideoCombinerGUI
             SnapRadio.IsChecked = !CutPlanner.UsesPrecise(piece.Entry, piece.Source);
             PreciseRadio.IsChecked = CutPlanner.UsesPrecise(piece.Entry, piece.Source);
             PreciseRadio.IsEnabled = !_isCombining && piece.Source.PreciseUnavailableReason is null;
-            PreciseRadio.ToolTip = piece.Source.PreciseUnavailableReason ??
-                                   "Cut on the exact frame: only the frames between the cut and the nearest keyframe are re-encoded";
+            PreciseReasonText.Text = piece.Source.PreciseUnavailableReason ?? "";
             _updatingRadios = false;
 
             if (VideoListBox.SelectedItem != piece.Entry)
@@ -595,7 +609,10 @@ namespace VideoCombinerGUI
         private void UpdateActionButtons()
         {
             var ready = _sequence is { Pieces.Count: > 0 } && !_isCombining;
-            CombineButton.IsEnabled = !_isCombining && _videoFiles.Count > 0;
+            CombineButton.IsEnabled = _isCombining || _videoFiles.Count > 0;
+            CombineButton.Content = _isCombining ? "Cancel" : "Combine Videos";
+            VideoListBox.IsEnabled = !_isCombining;
+            UpdateExportPanel();
             foreach (var control in new Control[]
                      {
                          PlayPauseButton, PrevFrameButton, NextFrameButton, SeekSlider, SplitButton, SetStartButton,
@@ -604,6 +621,38 @@ namespace VideoCombinerGUI
                 control.IsEnabled = ready;
             if (!ready) PreciseRadio.IsEnabled = false;
             UndoButton.IsEnabled = !_isCombining && _undo.Count > 0;
+        }
+
+        /// <summary>Shows how Precise cuts will be exported, with what each choice costs.</summary>
+        private void UpdateExportPanel()
+        {
+            var reencodes = _sequence is { Pieces.Count: > 0 } && _incompatibility == null &&
+                            VideoCombiner.NeedsReencoding(_videoFiles, _sources);
+            ExportPanel.Visibility = reencodes ? Visibility.Visible : Visibility.Collapsed;
+            ExportPanel.IsEnabled = !_isCombining;
+            if (!reencodes) return;
+
+            var sources = _sequence!.Pieces.Select(p => p.Source).ToList();
+            var fastReason = sources.Select(s => s.FastUnavailableReason).FirstOrDefault(r => r != null);
+            FastExportRadio.IsEnabled = fastReason == null;
+            if (fastReason != null) FullExportRadio.IsChecked = true;
+
+            var notes = new List<string>();
+            if (FastExportRadio.IsChecked == true)
+                notes.Add("Copied parts stay untouched, but some players (QuickTime and iPhone among them) may not play the result.");
+            else
+                notes.Add("Everything is re-encoded at high quality. 4K can take several minutes.");
+            if (sources.Any(s => s.HasDolbyVision))
+                notes.Add(FastExportRadio.IsChecked == true
+                    ? "Re-encoded frames lose Dolby Vision data."
+                    : "Dolby Vision isn't kept; the video stays 10-bit HDR.");
+            if (fastReason != null) notes.Add(fastReason);
+            ExportNoteText.Text = string.Join(" ", notes);
+        }
+
+        private void ExportRadio_Checked(object sender, RoutedEventArgs e)
+        {
+            if (IsLoaded) UpdateExportPanel();
         }
 
         #endregion
@@ -640,6 +689,7 @@ namespace VideoCombinerGUI
 
         private void MainWindow_Closed(object? sender, EventArgs e)
         {
+            _combineCts?.Cancel();
             _isPlaying = false;
             _clockTimer.Stop();
             PreviewVideoView.MediaPlayer = null;
@@ -925,10 +975,14 @@ namespace VideoCombinerGUI
                 return;
             }
 
+            // Snap on open-GOP video: the frames before the keyframe are stored after it, so the first half runs up to
+            // and including the keyframe (shown once more if both halves are kept).
+            var firstEnd = CutPlanner.UsesPrecise(entry, piece.Source) ? at : CutPlanner.SnapEnd(piece.Source, at) ?? at;
+
             PushUndo();
             var index = _videoFiles.IndexOf(entry);
-            _playhead = piece.ToSequence(at); // the new piece starts here
-            _videoFiles[index] = entry.CloneWith(entry.Start, at);
+            _playhead = piece.ToSequence(firstEnd); // the new piece starts here
+            _videoFiles[index] = entry.CloneWith(entry.Start, firstEnd);
             _videoFiles.Insert(index + 1, entry.CloneWith(at, entry.End));
             PreviewStatusText.Text = at < frame
                 ? $"Split {entry.Name} at {Fmt(at)}: the keyframe before the playhead ({Fmt(frame)}), so nothing is re-encoded."
@@ -1040,7 +1094,7 @@ namespace VideoCombinerGUI
             RebuildSequence();
             PreviewStatusText.Text = mode == CutMode.Snap
                 ? $"{entry.Name}: Snap. Cut points are on keyframes; nothing will be re-encoded."
-                : $"{entry.Name}: Precise. New cut points go on the exact frame; only nearby frames are re-encoded.";
+                : $"{entry.Name}: Precise. New cut points go on the exact frame.";
         }
 
         private void PushUndo()
@@ -1073,6 +1127,7 @@ namespace VideoCombinerGUI
             var ctrl = Keyboard.Modifiers.HasFlag(ModifierKeys.Control);
             switch (e.Key)
             {
+                case var _ when _isCombining: return;
                 case Key.Space: PlayPauseButton_Click(this, e); break;
                 case Key.Left when shift: StepKeyframe(forward: false); break;
                 case Key.Right when shift: StepKeyframe(forward: true); break;
