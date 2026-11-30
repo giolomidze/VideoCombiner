@@ -38,6 +38,10 @@ public static class CutPlanner
         return frames[Math.Max(i, 0)].Pts;
     }
 
+    /// <summary>Number (in display order) of the frame shown at <paramref name="time"/>.</summary>
+    public static int FrameIndexAt(SourceInfo source, TimeSpan time) =>
+        Math.Max(LastIndexAtOrBefore(source.Frames, time), 0);
+
     /// <summary>Presentation time of the frame after the one shown at <paramref name="time"/>, or the file's end.</summary>
     public static TimeSpan FrameAfter(SourceInfo source, TimeSpan time)
     {

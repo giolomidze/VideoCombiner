@@ -103,13 +103,16 @@
                  Click to move the playhead. -->
             <Canvas x:Name="ClipStrip" Grid.Row="2" Height="44" Margin="0,6,0,0" ClipToBounds="True"
                     Background="#FFF4F4F4" Cursor="Hand"
-                    SizeChanged="ClipStrip_SizeChanged" MouseLeftButtonDown="ClipStrip_MouseLeftButtonDown" />
+                    SizeChanged="ClipStrip_SizeChanged" MouseLeftButtonDown="Scrub_MouseLeftButtonDown"
+                    MouseMove="Scrub_MouseMove" MouseLeftButtonUp="Scrub_MouseLeftButtonUp"
+                    LostMouseCapture="Scrub_LostMouseCapture" />
 
             <!-- Ticks mark keyframes: where lossless (Snap) cuts can be made. -->
             <Slider x:Name="SeekSlider" Grid.Row="3" Margin="0,2,0,0" Minimum="0" Maximum="1"
-                    IsMoveToPointEnabled="True" IsEnabled="False" TickPlacement="TopLeft"
-                    ValueChanged="SeekSlider_ValueChanged"
-                    Thumb.DragStarted="SeekSlider_DragStarted" Thumb.DragCompleted="SeekSlider_DragCompleted" />
+                    IsEnabled="False" TickPlacement="TopLeft"
+                    ValueChanged="SeekSlider_ValueChanged" PreviewMouseLeftButtonDown="Scrub_MouseLeftButtonDown"
+                    MouseMove="Scrub_MouseMove" MouseLeftButtonUp="Scrub_MouseLeftButtonUp"
+                    LostMouseCapture="Scrub_LostMouseCapture" />
 
             <DockPanel Grid.Row="4" Margin="0,4,0,0" LastChildFill="False">
                 <Button x:Name="PrevFrameButton" Content="◀|" Width="40" Padding="3" Margin="0,0,4,0"

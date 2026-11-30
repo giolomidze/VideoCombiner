@@ -28,6 +28,7 @@ namespace VideoCombinerGUI
     /// </summary>
     public partial class MainWindow : Window
     {
+        private readonly string _ffmpegPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "external", "ffmpeg.exe");
         private readonly VideoCombiner _videoCombiner;
         private readonly FrameGrabber _frameGrabber;
         private static readonly string[] ValidVideoExtensions = { ".mp4", ".avi", ".mkv", ".webm", ".mov" };
@@ -47,7 +48,7 @@ namespace VideoCombinerGUI
         private bool _isPlaying;
         private int _playingIndex;
         private int _playGeneration;
-        private bool _resumeAfterDrag;
+        private bool _resumeAfterScrub;
 
         // VLC reports its time only every ~0.3 s, so between reports the playhead runs on a stopwatch.
         private TimeSpan _clockBase;
@@ -55,14 +56,18 @@ namespace VideoCombinerGUI
         private readonly System.Windows.Threading.DispatcherTimer _clockTimer =
             new(System.Windows.Threading.DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(15) };
 
-        // Exact-frame display while paused
+        // Frames shown while paused: the proxy's at once, then the sharp one when the playhead rests
+        private readonly Dictionary<string, ScrubProxy> _proxies = new(StringComparer.OrdinalIgnoreCase);
+        private readonly SemaphoreSlim _proxyQueue = new(1);
+        private readonly System.Windows.Threading.DispatcherTimer _settleTimer = new() { Interval = TimeSpan.FromMilliseconds(120) };
         private bool _grabRunning;
         private bool _grabPending;
+        private (string File, TimeSpan Time, bool Sharp)? _shown;
 
         // UI state
         private bool _isCombining;
         private CancellationTokenSource? _combineCts;
-        private bool _isSeekDragging;
+        private bool _isScrubbing;
         private bool _updatingSeekSlider;
         private bool _updatingRadios;
         private bool _syncingSelection;
@@ -89,10 +94,9 @@ namespace VideoCombinerGUI
         {
             InitializeComponent();
 
-            var ffmpegPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "external", "ffmpeg.exe");
-            _videoCombiner = new VideoCombiner(ffmpegPath);
+            _videoCombiner = new VideoCombiner(_ffmpegPath);
             _videoCombiner.ProcessingProgressChanged += OnProcessingProgressChanged;
-            _frameGrabber = new FrameGrabber(ffmpegPath);
+            _frameGrabber = new FrameGrabber(_ffmpegPath);
 
             VideoListBox.ItemsSource = _videoFiles;
             _videoFiles.CollectionChanged += VideoFiles_CollectionChanged;
@@ -103,6 +107,11 @@ namespace VideoCombinerGUI
             CombineButton.Click += CombineButton_Click;
 
             _clockTimer.Tick += (_, _) => AdvancePlayhead();
+            _settleTimer.Tick += (_, _) =>
+            {
+                _settleTimer.Stop();
+                GrabSharpFrame();
+            };
             Loaded += MainWindow_Loaded;
             Closed += MainWindow_Closed;
 
@@ -419,6 +428,7 @@ namespace VideoCombinerGUI
             try
             {
                 _sources[path] = await _videoCombiner.Probe.GetSourceInfoAsync(path);
+                _ = BuildProxyAsync(_sources[path]);
             }
             catch (Exception ex)
             {
@@ -443,6 +453,7 @@ namespace VideoCombinerGUI
                 _sequence = null;
                 RenderTimeline();
                 StillImage.Visibility = Visibility.Collapsed;
+                _shown = null;
                 EmptyText.Visibility = Visibility.Visible;
                 EmptyText.Text = _videoFiles.Count == 0
                     ? "Drop video files on the list to start."
@@ -559,12 +570,43 @@ namespace VideoCombinerGUI
 
         private void ClipStrip_SizeChanged(object sender, SizeChangedEventArgs e) => LayoutTimeline();
 
-        private void ClipStrip_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        /// <summary>
+        /// Pressing anywhere on the timeline or the slider moves the playhead there and keeps it under the mouse until
+        /// the button is released. (The slider's own dragging only follows the mouse from its thumb.)
+        /// </summary>
+        private void Scrub_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (_sequence == null || sender is not UIElement { IsEnabled: true } element) return;
+            _resumeAfterScrub = _isPlaying;
+            Pause();
+            _isScrubbing = true;
+            element.CaptureMouse();
+            ScrubTo(e.GetPosition(ClipStrip).X);
+            e.Handled = true;
+        }
+
+        private void Scrub_MouseMove(object sender, MouseEventArgs e)
+        {
+            if (_isScrubbing) ScrubTo(e.GetPosition(ClipStrip).X);
+        }
+
+        private void Scrub_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (_isScrubbing) ((UIElement)sender).ReleaseMouseCapture();
+        }
+
+        private void Scrub_LostMouseCapture(object sender, MouseEventArgs e)
+        {
+            if (!_isScrubbing) return;
+            _isScrubbing = false;
+            if (_resumeAfterScrub) Play();
+        }
+
+        private void ScrubTo(double x)
         {
             if (_sequence == null) return;
             var (trackLeft, trackWidth) = GetSeekTrackRange();
-            var fraction = Math.Clamp((e.GetPosition(ClipStrip).X - trackLeft) / trackWidth, 0, 1);
-            Seek(_sequence.Length * fraction);
+            if (trackWidth > 0) Seek(_sequence.Length * Math.Clamp((x - trackLeft) / trackWidth, 0, 1));
         }
 
         /// <summary>Updates everything that follows the playhead: slider, red line, time, current piece.</summary>
@@ -690,6 +732,9 @@ namespace VideoCombinerGUI
         private void MainWindow_Closed(object? sender, EventArgs e)
         {
             _combineCts?.Cancel();
+            _settleTimer.Stop();
+            foreach (var proxy in _proxies.Values) proxy.Dispose();
+            _closed = true;
             _isPlaying = false;
             _clockTimer.Stop();
             PreviewVideoView.MediaPlayer = null;
@@ -760,8 +805,16 @@ namespace VideoCombinerGUI
 
         private void OnPlaying()
         {
+            if (!_isPlaying)
+            {
+                // Paused before VLC had started: it ignores a pause that early, and the still must stay on top.
+                _player?.SetPause(true);
+                return;
+            }
+
             // VLC is rendering: drop the still frame that covered the video.
             StillImage.Visibility = Visibility.Collapsed;
+            _shown = null;
         }
 
         private void OnPlayerTimeChanged(long fileMs)
@@ -774,7 +827,7 @@ namespace VideoCombinerGUI
         /// <summary>Moves the playhead while playing, and goes to the next piece when this one's end is reached.</summary>
         private void AdvancePlayhead()
         {
-            if (!_isPlaying || _sequence == null || _isSeekDragging || !_clock.IsRunning) return;
+            if (!_isPlaying || _sequence == null || _isScrubbing || !_clock.IsRunning) return;
             var piece = _sequence.Pieces[_playingIndex];
             var source = _clockBase + _clock.Elapsed;
             if (source >= piece.To)
@@ -846,11 +899,82 @@ namespace VideoCombinerGUI
             }
         }
 
+        private bool _closed;
+
         /// <summary>
-        /// Shows the frame under the playhead, decoded by FFmpeg. Requests made while one is decoding are merged, so
-        /// scrubbing shows the latest position without queueing every frame.
+        /// Prepares a clip's scrubbing frames in the background: its keyframes right away, then every frame, one clip
+        /// at a time.
         /// </summary>
-        private async void ShowStill()
+        private async Task BuildProxyAsync(SourceInfo source)
+        {
+            if (_proxies.ContainsKey(source.FilePath)) return;
+            var proxy = new ScrubProxy(_ffmpegPath, source);
+            _proxies[source.FilePath] = proxy;
+            try
+            {
+                await Task.Run(proxy.BuildKeyframesAsync);
+                ShowStill();
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or IOException)
+            {
+                // Scrubbing starts with the full set instead.
+            }
+
+            await _proxyQueue.WaitAsync();
+            try
+            {
+                if (_closed) return;
+                await Task.Run(proxy.BuildAsync);
+                ShowStill();
+            }
+            catch (OperationCanceledException)
+            {
+                // The window closed.
+            }
+            catch (Exception ex)
+            {
+                // Scrubbing falls back to keyframes, and decodes the exact frame when the playhead rests.
+                if (!_closed) PreviewStatusText.Text = ex.Message;
+            }
+            finally
+            {
+                _proxyQueue.Release();
+            }
+        }
+
+        /// <summary>
+        /// Shows the frame under the playhead: its proxy at once, then the sharp frame when the playhead rests. Until
+        /// the proxy has that frame, sharp frames are decoded one after another instead.
+        /// </summary>
+        private void ShowStill()
+        {
+            if (_isPlaying || _sequence is not { Pieces.Count: > 0 } sequence) return;
+            var frame = sequence.SnapToFrame(_playhead);
+            var piece = sequence.Pieces[sequence.IndexAt(frame)];
+            var time = piece.ToSource(frame);
+            if (_shown is { Sharp: true } shown && shown.File == piece.Source.FilePath && shown.Time == time) return;
+
+            _settleTimer.Stop();
+            if (_proxies.TryGetValue(piece.Source.FilePath, out var proxy) &&
+                proxy.TryGet(CutPlanner.FrameIndexAt(piece.Source, time)) is { } prepared)
+            {
+                SetStill(prepared.Jpeg);
+                if (!prepared.IsExact) CurrentClipText.Text += "  (≈ nearest prepared frame)";
+                _shown = (piece.Source.FilePath, time, Sharp: false);
+                _settleTimer.Start();
+            }
+            else
+            {
+                GrabSharpFrame();
+            }
+        }
+
+        /// <summary>
+        /// Decodes the frame under the playhead at full quality. Requests made meanwhile are merged into one. A frame
+        /// that's no longer current is still shown if nothing better is (no proxy yet), so dragging always shows
+        /// something.
+        /// </summary>
+        private async void GrabSharpFrame()
         {
             if (_isPlaying) return;
             if (_grabRunning)
@@ -868,18 +992,16 @@ namespace VideoCombinerGUI
                     if (_sequence is not { Pieces.Count: > 0 } sequence) break;
                     var frame = sequence.SnapToFrame(_playhead);
                     var piece = sequence.Pieces[sequence.IndexAt(frame)];
-                    var bytes = await _frameGrabber.GrabAsync(piece.Source, piece.ToSource(frame), 720);
-                    if (_isPlaying) break;
-                    if (_grabPending) continue; // the playhead moved meanwhile: show the newer frame instead
+                    var time = piece.ToSource(frame);
+                    var bytes = await _frameGrabber.GrabAsync(piece.Source, time, 720);
+                    if (_isPlaying || _closed) break;
 
-                    var image = new BitmapImage();
-                    image.BeginInit();
-                    image.CacheOption = BitmapCacheOption.OnLoad;
-                    image.StreamSource = new MemoryStream(bytes);
-                    image.EndInit();
-                    image.Freeze();
-                    StillImage.Source = image;
-                    StillImage.Visibility = Visibility.Visible;
+                    var current = _sequence?.SnapToFrame(_playhead);
+                    var isCurrent = _sequence == sequence && current == frame;
+                    if (!isCurrent && _shown is { Sharp: false }) continue; // the proxy already shows a newer frame
+                    SetStill(bytes);
+                    _shown = (piece.Source.FilePath, time, Sharp: isCurrent);
+                    if (isCurrent) UpdatePlayheadUi(); // drops the "nearest prepared frame" note
                 } while (_grabPending);
             }
             catch (Exception ex)
@@ -892,25 +1014,22 @@ namespace VideoCombinerGUI
             }
         }
 
+        private void SetStill(byte[] encoded)
+        {
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.StreamSource = new MemoryStream(encoded);
+            image.EndInit();
+            image.Freeze();
+            StillImage.Source = image;
+            StillImage.Visibility = Visibility.Visible;
+        }
+
         private void SeekSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
             if (_updatingSeekSlider || _lengthUpdating) return;
             Seek(TimeSpan.FromMilliseconds(e.NewValue));
-        }
-
-        private void SeekSlider_DragStarted(object sender, DragStartedEventArgs e)
-        {
-            // Scrub on still frames; resume afterwards if it was playing.
-            _resumeAfterDrag = _isPlaying;
-            Pause();
-            _isSeekDragging = true;
-        }
-
-        private void SeekSlider_DragCompleted(object sender, DragCompletedEventArgs e)
-        {
-            _isSeekDragging = false;
-            Seek(TimeSpan.FromMilliseconds(SeekSlider.Value));
-            if (_resumeAfterDrag) Play();
         }
 
         private void VolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)

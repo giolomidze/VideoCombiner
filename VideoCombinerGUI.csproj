@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
         <OutputType>WinExe</OutputType>
@@ -21,6 +21,10 @@
         <Compile Remove="tests/**" />
         <None Remove="tests/**" />
         <Page Remove="tests/**" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="VideoCombinerGUI.Tests" />
     </ItemGroup>
 
     <ItemGroup>

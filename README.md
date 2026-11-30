@@ -35,6 +35,10 @@ VideoCombiner is a Windows desktop app (C#, WPF, .NET 8) that joins multiple vid
   containers or codecs (for example, a `.webm` with a `.mov`) will usually fail or produce a broken file.
 - **Only MOV output keeps extra tracks and metadata.** Other containers keep one video and one audio track, and drop
   the timecode and camera metadata.
+- **Scrubbing uses temporary disk space** for small copies of each clip's frames (deleted when the app closes). Right
+  after adding a clip, dragging shows the nearest keyframe (marked ≈) until every frame is prepared; an NVIDIA GPU makes
+  that about three times faster. Clips over 18,000 frames (5 minutes at 60 fps) scrub on
+  every 2nd frame or fewer; the exact frame appears when you stop.
 - **Playback is a preview.** It plays the source files piece by piece, so there can be a short hitch between pieces that
   isn't in the combined file.
 - **Metadata comes from the first clip.** Per-clip metadata (for example each clip's own location) isn't merged.
@@ -122,6 +126,7 @@ dotnet test VideoCombinerGUI.sln --filter "Category!=Integration"
 | `Sequence.cs`             | The clips end to end: timeline/source mapping, frame steps  |
 | `TimelineLayout.cs`       | Timeline placement and time formatting                      |
 | `FrameGrabber.cs`         | Decodes the exact frame shown while paused                  |
+| `ScrubProxy.cs`           | Small copies of a clip's frames for instant scrubbing       |
 | `OutputFormat.cs`         | Output container choices and the default format for a batch |
 | `FFmpegProgressParser.cs` | Parses FFmpeg `time=` output into a progress percentage     |
 | `external/ffmpeg.exe`     | Bundled FFmpeg binary                                       |

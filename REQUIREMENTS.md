@@ -72,6 +72,7 @@ The application allows users to add multiple video files through a drag-and-drop
 - **FR-7.1**: The application shall show all clips end to end on one timeline as soon as they have been read
 - **FR-7.2**: The application shall play the sequence straight through, applying every cut, without building a file first
 - **FR-7.3**: While paused, the application shall show the exact frame under the playhead
+- **FR-7.7**: Moving the playhead shall show its frame immediately, using small copies of the clip's frames prepared in the background, and replace it with the full-quality frame when the playhead rests
 - **FR-7.4**: Each piece shall be placed at its exact start in the combined video
 - **FR-7.5**: Playback shall not show frames that have been cut away
 - **FR-7.6**: The application shall mark clips that can't be joined with the first one, explain why, and refuse to combine them
