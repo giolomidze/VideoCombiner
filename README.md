@@ -1,6 +1,10 @@
 # VideoCombiner
 
-VideoCombiner is a Windows desktop app (C#, WPF, .NET 8) that joins multiple video files into one using FFmpeg.
+VideoCombiner joins multiple video files into one using FFmpeg. It comes as two native apps that cut and join clips
+the same way:
+
+- **Windows:** C#, WPF, .NET 8 (repository root)
+- **macOS:** Swift, SwiftUI and AVFoundation, in [`mac/`](#macos-app)
 
 ## Features
 
@@ -42,7 +46,6 @@ VideoCombiner is a Windows desktop app (C#, WPF, .NET 8) that joins multiple vid
 - **Playback is a preview.** It plays the source files piece by piece, so there can be a short hitch between pieces that
   isn't in the combined file.
 - **Metadata comes from the first clip.** Per-clip metadata (for example each clip's own location) isn't merged.
-- **Windows only**, because it uses WPF.
 - **Precise needs 8- or 10-bit 4:2:0 H.264 or HEVC.** Re-encoding drops Dolby Vision data; HDR (HLG/HDR10 color) stays.
 - **Snap on open-GOP HEVC** (iPhone footage): splitting a clip and keeping both halves shows one frame twice at the
   split, because the frames before a keyframe are stored after it. Deleting either half leaves no repeat.
@@ -144,6 +147,68 @@ dotnet test VideoCombinerGUI.sln --filter "Category!=Integration"
 - [LibVLCSharp](https://github.com/videolan/libvlcsharp) (NuGet `LibVLCSharp.WPF`) and libvlc (NuGet
   `VideoLAN.LibVLC.Windows`) for playback. Both are LGPL-2.1-or-later.
 
+## macOS app
+
+A native Mac app in `mac/`, built with SwiftUI and AVFoundation. It has the same features as the Windows app: the
+clip list, timeline, Snap and Precise cuts, Full and Fast export, output formats and MOV metadata.
+
+- **Core:** `mac/Sources/VideoCombinerCore` is a Swift port of the Windows app's core (cut planning, probing, export
+  arguments, combining), with the same rules and tests. It's a Swift package, so it builds and tests without Xcode's
+  UI.
+- **Preview:** AVFoundation plays the timeline as one composition, so playback runs straight through cuts with no hitch
+  between pieces, and paused seeks show the exact frame. That replaces VLC, the frame grabber and the scrub proxies.
+  Files AVFoundation can't open (MKV, WebM, AVI) play from a preview copy that FFmpeg makes in the background: remuxed
+  for H.264/HEVC, otherwise re-encoded with VideoToolbox. Preview copies are deleted when the app quits.
+- **FFmpeg is bundled, as on Windows:** `mac/external/ffmpeg` and `ffprobe` are a static arm64 build (FFmpeg 9.1 by
+  Martin Riedl, with libx264 and libx265). The build signs them into `Video Combiner.app/Contents/Helpers`.
+  `mac/scripts/fetch-ffmpeg.sh` downloads them again and checks pinned SHA-256 sums.
+
+Requirements: macOS 15 or newer on Apple silicon, and Xcode 16 or newer to build.
+
+### Build and run
+
+Open `mac/VideoCombiner.xcodeproj` in Xcode and run the **VideoCombiner** scheme, or from the terminal:
+
+```
+xcodebuild -project mac/VideoCombiner.xcodeproj -scheme VideoCombiner -configuration Release build
+```
+
+Builds are signed to run locally. To distribute, set your team under Signing & Capabilities, then archive and
+notarize. The hardened runtime is already on.
+
+### Shortcuts
+
+Space plays and pauses. ← → step frames and ⇧← ⇧→ step keyframes. S splits, I trims the start, O trims the end,
+Delete removes the piece, ⌘Z undoes, ⌘O adds clips and ⌘E combines. Every command is also in the **Clip** and
+**Playback** menus. Videos can be dropped on the list, opened with the app from Finder, or dropped on its Dock icon.
+
+### Tests
+
+```
+cd mac
+swift test
+```
+
+Integration tests need FFmpeg. They use `mac/external` by default, or a folder given in `VIDEOCOMBINER_FFMPEG_DIR`
+(for example `VIDEOCOMBINER_FFMPEG_DIR=/opt/homebrew/bin swift test`), and skip when neither has it. They are the
+Windows suite's frame-exact checks: Snap, Precise Full and Precise Fast on H.264, closed-GOP HEVC and iPhone-style
+open-GOP 10-bit HEVC, plus MOV tracks, timecode and metadata, cancellation, and refusing mismatched clips.
+
+### Mac project structure
+
+| Path                               | Purpose                                                       |
+|------------------------------------|---------------------------------------------------------------|
+| `mac/VideoCombiner.xcodeproj`      | The app target; `App/` is a synchronized folder               |
+| `mac/App/EditorModel.swift`        | The editor: clip list, timeline, playhead, edits, undo, combine |
+| `mac/App/PreviewPlayer.swift`      | AVFoundation preview, frame-exact seeking, preview copies     |
+| `mac/App/*View.swift`, `TimelineStrip.swift` | SwiftUI views                                       |
+| `mac/Package.swift`, `mac/Sources/VideoCombinerCore` | Core logic (Swift package)                  |
+| `mac/Tests/VideoCombinerCoreTests` | Unit and FFmpeg integration tests (Swift Testing)             |
+| `mac/external/`                    | Bundled `ffmpeg` and `ffprobe`                                |
+| `mac/scripts/fetch-ffmpeg.sh`      | Downloads and verifies the bundled FFmpeg                     |
+| `mac/Support/Info.plist`           | Document types for "Open With" (merged with build settings)   |
+
 ## Contributing
 
-Contributions are welcome! Please run `dotnet test` before opening a pull request.
+Contributions are welcome! Please run `dotnet test` (Windows) or `swift test` in `mac/` before opening a pull
+request.
