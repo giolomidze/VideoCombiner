@@ -5,3 +5,18 @@ riderModule.iml
 /_ReSharper.Caches/
 .idea
 .vs/
+# macOS
+.DS_Store
+
+# Swift Package Manager (mac/)
+.build/
+.swiftpm/
+/mac/Package.resolved
+
+# Xcode
+DerivedData/
+build/
+*.xcuserstate
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
