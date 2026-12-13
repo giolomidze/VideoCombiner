@@ -33,13 +33,14 @@ The application allows users to add multiple video files through a drag-and-drop
   - WebM (.webm)
   - MOV (.mov)
 - **FR-2.2**: The application shall reject files with unsupported extensions
-- **FR-2.3**: The application shall output combined videos in MP4 format by default
+- **FR-2.3**: The application shall let the user choose the output container (MP4, MOV, MKV, AVI, WebM); it defaults to the input files' shared format, or MP4 when they differ
+- **FR-2.4**: When the output is MOV, the application shall keep all video and audio tracks, the timecode track, and the first input's container metadata
 
 ### 2.3 Video Combination Functionality
 - **FR-3.1**: The application shall combine multiple video files sequentially into a single output file
 - **FR-3.2**: The application shall use FFmpeg's concat demuxer for efficient video combination
 - **FR-3.3**: The application shall preserve video quality by using stream copy (no re-encoding); input videos must therefore share the same codec, resolution and frame rate, and mismatched inputs cause processing to fail
-- **FR-3.4**: The application shall calculate total duration of all input videos before processing
+- **FR-3.4**: The application shall calculate total duration of all input videos before processing, reading each duration with FFprobe
 - **FR-3.5**: The application shall create a temporary file list for FFmpeg processing
 - **FR-3.6**: The application shall clean up temporary files after processing completes
 
@@ -53,8 +54,8 @@ The application allows users to add multiple video files through a drag-and-drop
 
 ### 2.5 Output File Management
 - **FR-5.1**: The application shall prompt the user to select output file location and name
-- **FR-5.2**: The application shall provide a file save dialog with MP4 format filter
-- **FR-5.3**: The application shall set a default output filename ("combined_video.mp4")
+- **FR-5.2**: The application shall provide a file save dialog with a filter for each supported output format, preselecting the default format
+- **FR-5.3**: The application shall set a default output filename of "combined_video" with the default format's extension
 - **FR-5.4**: The application shall validate that at least one video file is selected before allowing combination
 - **FR-5.5**: The application shall clear the video list after successful combination
 - **FR-5.6**: The application shall overwrite an existing output file once the user has confirmed the overwrite in the save dialog
@@ -67,6 +68,26 @@ The application allows users to add multiple video files through a drag-and-drop
 - **FR-6.5**: The application shall validate FFmpeg exit codes and report errors appropriately
 - **FR-6.6**: The application shall re-enable the combine button after processing completes or fails
 
+### 2.7 Sequence Playback
+- **FR-7.1**: The application shall show all clips end to end on one timeline as soon as they have been read
+- **FR-7.2**: The application shall play the sequence straight through, applying every cut, without building a file first
+- **FR-7.3**: While paused, the application shall show the exact frame under the playhead
+- **FR-7.7**: Moving the playhead shall show its frame immediately, using small copies of the clip's frames prepared in the background, and replace it with the full-quality frame when the playhead rests
+- **FR-7.4**: Each piece shall be placed at its exact start in the combined video
+- **FR-7.5**: Playback shall not show frames that have been cut away
+- **FR-7.6**: The application shall mark clips that can't be joined with the first one, explain why, and refuse to combine them
+
+### 2.8 Cutting
+- **FR-8.1**: The user shall be able to set a start and an end point for each clip in the list; the frame shown when the end is set is the last one kept
+- **FR-8.2**: The user shall be able to split a clip at the playhead into two list entries for the same file; removing a piece cuts it out
+- **FR-8.3**: Each clip shall have a cut mode: Snap (default) or Precise
+- **FR-8.4**: Snap cuts shall not re-encode: the start moves back to a keyframe a piece can start at, and the end forward to a keyframe boundary when the video has B-frames (exact otherwise). Open-GOP HEVC in MP4/MOV shall be supported
+- **FR-8.5**: Precise cuts shall be frame-accurate for 8- and 10-bit 4:2:0 H.264 and HEVC, exported by re-encoding everything (Full, default) or only the frames near cuts (Fast); the reason shall be visible when a choice isn't available
+- **FR-8.9**: Combining shall be cancellable, and shall replace an existing output file only once the new one is complete
+- **FR-8.6**: Playback and the combined output shall apply every clip's cuts, and the timeline shall show each piece's cut length
+- **FR-8.8**: Edits shall act on the piece under the playhead and be undoable
+- **FR-8.7**: Cuts shall preserve the MOV behaviour of FR-2.4 (all tracks, timecode, first clip's metadata)
+
 ## 3. Technical Requirements
 
 ### 3.1 Platform and Technology Stack
@@ -76,14 +97,15 @@ The application allows users to add multiple video files through a drag-and-drop
 - **TR-1.4**: The application shall use C# programming language
 
 ### 3.2 Dependencies
-- **TR-2.1**: The application requires FFmpeg executable (ffmpeg.exe) to be present in the `external` folder
-- **TR-2.2**: The application shall use TagLib# library for reading video metadata (duration)
-- **TR-2.3**: The application shall have no third-party dependencies beyond FFmpeg and TagLib#
+- **TR-2.1**: The application requires FFmpeg executables (ffmpeg.exe and ffprobe.exe, from the same build) to be present in the `external` folder
+- **TR-2.2**: The application shall read clip durations, keyframes (packet flag `K`) and stream info with FFprobe, printed with `-unit`
+- **TR-2.3**: The application shall use LibVLCSharp (`LibVLCSharp.WPF`) with the native libvlc package (`VideoLAN.LibVLC.Windows`) for playback
+- **TR-2.4**: The application shall have no third-party dependencies beyond FFmpeg/FFprobe and LibVLCSharp/libvlc
 
 ### 3.3 File Format Support
 - **TR-3.1**: Input formats: MP4, AVI, MKV, WebM, MOV
-- **TR-3.2**: Output format: MP4 (default)
-- **TR-3.3**: The application shall use FFmpeg's concat demuxer format for file list generation
+- **TR-3.2**: Output formats: MP4, MOV, MKV, AVI, WebM (default: inputs' shared format, else MP4)
+- **TR-3.3**: The application shall join pieces with FFmpeg's concat demuxer. In MP4/MOV, copied pieces are cut by packet timestamps and, for open-GOP HEVC, marked as splice points; other containers use `inpoint`/`outpoint`/`duration`. Full exports use the trim and concat filters
 
 ### 3.4 Process Management
 - **TR-4.1**: The application shall execute FFmpeg as a separate process
@@ -96,16 +118,15 @@ The application allows users to add multiple video files through a drag-and-drop
 
 ### 4.1 Main Window Layout
 - **UI-1.1**: The application shall display a main window titled "Video Combiner"
-- **UI-1.2**: The main window shall have a default size of 600x400 pixels
-- **UI-1.3**: The window shall use a Grid layout with three rows:
-  - Row 1: Video list area (expandable)
-  - Row 2: Progress display area (auto height)
-  - Row 3: Action buttons area (auto height)
+- **UI-1.2**: The main window shall have a default size of 1200x760 pixels and a minimum size of 900x520
+- **UI-1.3**: The window shall have two resizable columns separated by a splitter:
+  - Left: video list (expandable), progress display and the Combine button
+  - Right: the player, the timeline and the editing controls
 
 ### 4.2 Video List Display
 - **UI-2.1**: The application shall display added video files in a ListBox component
 - **UI-2.2**: The ListBox shall support drag-and-drop operations
-- **UI-2.3**: The ListBox shall display full file paths of added videos, trimmed with an ellipsis when too long
+- **UI-2.3**: The ListBox shall display each entry's file name and cut range, trimmed with an ellipsis when too long, with the full path in a tooltip
 - **UI-2.4**: The ListBox shall have margins for proper spacing
 - **UI-2.5**: Each list item shall show Move Up (↑), Move Down (↓) and Remove (✕) buttons with tooltips
 - **UI-2.6**: The Move Up button shall be disabled on the first item and the Move Down button on the last item
@@ -123,6 +144,13 @@ The application allows users to add multiple video files through a drag-and-drop
 - **UI-4.2**: The button shall be disabled during video processing
 - **UI-4.3**: The button shall have appropriate padding (10,5) for visual appeal
 - **UI-4.4**: The button shall be enabled after processing completes or fails
+
+### 4.5 Player and Timeline
+- **UI-5.1**: The timeline shall show one block per piece with its name and source range, a gap at every cut, the playhead in red, and the current piece outlined; pieces of one file share a color and clips that don't match are red
+- **UI-5.2**: The timeline shall share the seek slider's scale; slider ticks mark keyframes
+- **UI-5.3**: The panel shall provide play/pause, frame and keyframe steps, volume, and a time label with milliseconds
+- **UI-5.4**: The panel shall provide Split, Trim start, Trim end, Delete piece, Reset piece, Undo and Snap/Precise, with keyboard shortcuts; the status line shall say when a cut moved to a keyframe
+- **UI-5.5**: WPF content over the video shall be placed in the VideoView's overlay content
 
 ## 5. Non-Functional Requirements
 
@@ -153,9 +181,10 @@ The application allows users to add multiple video files through a drag-and-drop
 ## 6. Installation and Deployment Requirements
 
 ### 6.1 Distribution
-- **IDR-1.1**: The application shall include FFmpeg executable in the deployment package
-- **IDR-1.2**: FFmpeg executable shall be located in the `external` folder relative to the application executable
-- **IDR-1.3**: The application shall automatically copy FFmpeg to the output directory during build
+- **IDR-1.1**: The application shall include the FFmpeg and FFprobe executables in the deployment package
+- **IDR-1.2**: The FFmpeg and FFprobe executables shall be located in the `external` folder relative to the application executable
+- **IDR-1.3**: The application shall automatically copy FFmpeg and FFprobe to the output directory during build
+- **IDR-1.4**: The build shall copy the x64 and arm64 libvlc binaries (from the `VideoLAN.LibVLC.Windows` package) to `libvlc\win-<arch>`; the x86 copy is turned off
 
 ### 6.2 Prerequisites
 - **IDR-2.1**: Users must have the .NET 8.0 Desktop Runtime installed
@@ -164,8 +193,6 @@ The application allows users to add multiple video files through a drag-and-drop
 ## 7. Future Enhancements (Out of Scope)
 
 The following features are considered for future versions but are not part of the current requirements:
-- Video preview before combining
-- Custom output format selection
 - Video quality/encoding options
 - Batch processing capabilities
 
